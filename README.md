@@ -3,6 +3,20 @@
 **About 2× faster than official llama.cpp on three NVIDIA cards (Windows, CUDA).**
 **三张 NVIDIA 显卡上比官方 llama.cpp 快约 2 倍（Windows，CUDA）。**
 
+## One-click setup: copy this to your AI assistant / 一键部署：复制到你的 AI 助手
+
+```text
+Set up the triple-GPU llama.cpp fork on this PC. Read and follow, step by step:
+https://github.com/zletpm/llama_triple_gpu/blob/triple-gpu/docs/triple-gpu/AI_SETUP.md
+Ask me before installing or downloading anything. Measure the speed before and after, and tell me both numbers.
+```
+
+```text
+请在这台电脑上部署三显卡版 llama.cpp。阅读并逐步执行这份说明（后半部分是中文）：
+https://github.com/zletpm/llama_triple_gpu/blob/triple-gpu/docs/triple-gpu/AI_SETUP.md
+安装或下载任何东西之前先问我。测出部署前后的速度，把两个数字都告诉我。
+```
+
 ## English
 
 **Do you have this problem?** You have 2 or 3 NVIDIA cards, but each card stays well below 100% busy while llama.cpp reads prompts, or adding a card makes it slower. On Windows the cards mostly take turns. This fork makes them work at the same time.
