@@ -2058,6 +2058,13 @@ private:
             return {};
         }
 
+        // (local) a draft context that keeps only its attention window (LLAMA_DRAFT_SWA_FULL=0) cannot copy cells from one
+        // sequence to another (that crashed the server): the slots with the draft model neither take nor give a prompt start
+        static const bool draft_windowed = [] { const char * v = getenv("LLAMA_DRAFT_SWA_FULL"); return v != nullptr && atoi(v) == 0; }();
+        if (draft_windowed && slot.ctx_dft != nullptr) {
+            return {};
+        }
+
         // the state is only valid for the same adapters, see launch_slot_with_task()
         const auto task_loras = get_task_lora(task);
         if (lora_all_alora(task_loras)) {
@@ -2070,6 +2077,7 @@ private:
             infos[i].can_donate = other.is_processing()
                 && other.task->type == task.type
                 && can_share_task(*other.task)
+                && !(draft_windowed && other.ctx_dft != nullptr)
                 && are_lora_equal(other.lora, task_loras);
 
             const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
