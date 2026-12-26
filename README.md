@@ -1,3 +1,75 @@
+# llama.cpp triple-GPU fork / 三显卡分支
+
+**About 2× faster than official llama.cpp on three NVIDIA cards (Windows, CUDA).**
+**三张 NVIDIA 显卡上比官方 llama.cpp 快约 2 倍（Windows，CUDA）。**
+
+## English
+
+**Do you have this problem?** You have 2 or 3 NVIDIA cards, but each card stays well below 100% busy while llama.cpp reads prompts, or adding a card makes it slower. On Windows the cards mostly take turns. This fork makes them work at the same time.
+
+Measured on one Windows 11 PC (RTX 5090 Laptop + RTX 5070 Ti + RTX 5080), batch job with 64 short requests at once:
+
+| Setup | Requests per minute |
+|---|---|
+| Official llama.cpp, 2 cards (its best setting here) | about 1,400 |
+| Official llama.cpp, 3 cards (the third card makes it slower) | about 1,100 |
+| **This fork, 3 cards** | **about 2,300** |
+| This fork, 3 cards, engine change only | about 1,900 |
+| This fork, 2 cards | about 1,500 |
+
+That is about 2× the official build on the same three cards and about 1.6× its best setting. Answers stayed the same within normal run-to-run noise. 20,000 requests in a row ran without an error.
+
+**Try it** (build this branch first, see the details page). Set these variables, then start `llama-server` with `-sm layer -ngl 99` and no `-ot` rule:
+
+    GGML_CUDA_STAGED_COPY=1       # copy between cards through main memory
+    GGML_CUDA_FEEDER=1            # one helper thread for each card after the first
+    LLAMA_GRAPH_REUSE_DISABLE=1   # needed for the two above to pay off
+    LLAMA_SERVER_LANES=4          # optional: for batch jobs that need one token per request
+
+The log must say `pipeline parallelism enabled`. Everything is off unless you set the variables.
+
+**Limits.** Tested on one PC, one model, Windows + CUDA only. Measured: reading prompts with many requests at once. Not measured: text generation speed, Linux, AMD. Exact numbers, how it works and what was not tested: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-gpu/TRIPLE_GPU.md).
+
+## 中文
+
+**你有没有这个问题？** 你有 2 到 3 张 NVIDIA 显卡，但 llama.cpp 读提示时每张卡的占用都远低于 100%，或者多加一张卡反而更慢。在 Windows 上，几张卡大部分时间是轮流干活。这个分支让它们同时干活。
+
+在一台 Windows 11 电脑上实测（RTX 5090 笔记本卡 + RTX 5070 Ti + RTX 5080），批量任务，同时 64 个短请求：
+
+| 配置 | 每分钟请求数 |
+|---|---|
+| 官方 llama.cpp，2 张卡（官方版在这台电脑上的最好设置） | 约 1,400 |
+| 官方 llama.cpp，3 张卡（加第三张卡反而更慢） | 约 1,100 |
+| **本分支，3 张卡** | **约 2,300** |
+| 本分支，3 张卡，只改引擎 | 约 1,900 |
+| 本分支，2 张卡 | 约 1,500 |
+
+也就是同样三张卡上约为官方版的 2 倍，约为官方最好设置的 1.6 倍。答案没有变化（在正常的重跑波动之内）。连续 20,000 个请求没有报错。
+
+**怎么用**（先编译本分支，见详细说明）。设好下面的变量，再用 `-sm layer -ngl 99` 启动 `llama-server`，不要加 `-ot` 规则：
+
+    GGML_CUDA_STAGED_COPY=1       # 卡间数据经主机内存中转
+    GGML_CUDA_FEEDER=1            # 第一张卡之后，每张卡一个辅助线程
+    LLAMA_GRAPH_REUSE_DISABLE=1   # 前两项要靠它才见效
+    LLAMA_SERVER_LANES=4          # 可选：用于每个请求只要 1 个 token 的批量任务
+
+日志里要出现 `pipeline parallelism enabled`。不设这些变量就全部不生效。
+
+**限制。** 只在一台电脑、一个模型、Windows + CUDA 上测过。测的是：同时很多请求时读提示的速度。没测：生成文字的速度、Linux、AMD。精确数字、原理和没测的内容见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。
+
+## Credits / 致谢
+**Lei Zeng (GitHub zletpm) — project lead.** He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.<br>
+**雷的工作电脑维护CC** — an AI assistant (Claude Code, Anthropic) working on Lei's PC: tracing, code and measurements, directed by Lei.<br>
+All code in this branch was written by AI under Lei's direction and has not been reviewed by the llama.cpp maintainers.<br>
+
+**Lei Zeng（GitHub zletpm）— 项目负责人。** 他发现每张卡只有约 65% 的时间在忙；从算力推断（5080 + 5070 Ti 约等于一张桌面版 5090）这是软件上的损失；决定修改引擎源码；在第一次三卡测试更慢之后坚持重试三卡；在服务端改动被判断为"不值得做"之后坚持推进；制定验收测试；搭建并运行这套硬件。<br>
+**雷的工作电脑维护CC** — 在雷的电脑上工作的 AI 助手（Claude Code，Anthropic）：在雷的指导下做追踪、写代码、做测量。<br>
+本分支的全部代码由 AI 在雷的指导下编写，未经 llama.cpp 维护者审阅。<br>
+
+*Below this line is the original llama.cpp README. / 以下是 llama.cpp 原版 README。*
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
