@@ -1733,11 +1733,13 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     }
 }
 
-void llama_context::set_embeddings_layer_inp_paused(bool pause) {
+void llama_context::set_embeddings_layer_inp_paused(bool pause, bool reserve) {
     if (pause == layer_inp_paused) {
         return;
     }
-    synchronize();
+    if (reserve) {
+        synchronize();
+    }
     if (pause) {
         layer_inp_saved = cparams.embeddings_layer_inp;
         for (size_t i = 0; i < cparams.embeddings_layer_inp.size(); i++) {
@@ -1747,7 +1749,9 @@ void llama_context::set_embeddings_layer_inp_paused(bool pause) {
         cparams.embeddings_layer_inp = layer_inp_saved;
     }
     layer_inp_paused   = pause;
-    sched_need_reserve = true;
+    if (reserve) {
+        sched_need_reserve = true;
+    }
 }
 
 bool llama_context::set_embeddings_layer_inp_attn(bool value) {
@@ -5248,8 +5252,8 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
 }
 
-void llama_set_embeddings_layer_inp_paused(llama_context * ctx, bool pause) {
-    ctx->set_embeddings_layer_inp_paused(pause);
+void llama_set_embeddings_layer_inp_paused(llama_context * ctx, bool pause, bool reserve) {
+    ctx->set_embeddings_layer_inp_paused(pause, reserve);
 }
 
 bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {

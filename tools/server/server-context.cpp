@@ -1226,6 +1226,9 @@ private:
     int32_t lane_next  = 0;
     bool    lane_mode  = false; // a lane decode is being prepared or queued
     bool    lane_feat_paused = false;
+    int     lane_filter = 0; // pre_decode(): 0 all slots, 1 only the slots with a lane request, 2 only the others
+    // LLAMA_SERVER_LANES_MIXED=1: while other requests run, the lane requests stay on the pipeline (each round: a lane step, then the others)
+    const bool lanes_mixed = [] { const char * v = getenv("LLAMA_SERVER_LANES_MIXED"); return v && atoi(v) != 0; }();
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
@@ -3902,15 +3905,49 @@ private:
         }
 
         const bool use_lanes = lanes_usable();
-        while (!use_lanes && !lanes_pending.empty()) {
+        bool mixed = false;
+        if (!use_lanes && lanes_mixed && n_lanes >= 2) {
+            for (const auto & slot : slots) {
+                mixed = mixed || (slot.is_processing() && lane_task(slot));
+            }
+        }
+        while (!use_lanes && !mixed && !lanes_pending.empty()) {
             lane_finish();
         }
         // the draft model does not read lane requests: the target does not copy its layer inputs for them
-        if (spec && use_lanes != lane_feat_paused) {
-            llama_set_embeddings_layer_inp_paused(ctx_tgt, use_lanes);
+        if (spec && !mixed && use_lanes != lane_feat_paused) {
+            llama_set_embeddings_layer_inp_paused(ctx_tgt, use_lanes, false);
             lane_feat_paused = use_lanes;
         }
-        if (spec && !use_lanes) {
+        if (mixed) {
+            // first one step of the lane requests, queued; then the other requests the usual way
+            try {
+                if (spec && !lane_feat_paused) {
+                    llama_set_embeddings_layer_inp_paused(ctx_tgt, true, false);
+                    lane_feat_paused = true;
+                }
+                lane_filter = 1;
+                lane_mode   = true;
+                pre_decode();
+                lane_mode   = false;
+                lane_filter = 0;
+                if (batch.size() > 0 || !lanes_pending.empty()) {
+                    lane_step();
+                }
+            } catch (const std::exception & e) {
+                lane_mode   = false;
+                lane_filter = 0;
+                SRV_ERR("lane step failed: %s\n", e.what());
+                abort_all_slots("lane step failed: " + std::string(e.what()));
+                return;
+            }
+            if (spec && lane_feat_paused) {
+                llama_set_embeddings_layer_inp_paused(ctx_tgt, false, false);
+                lane_feat_paused = false;
+            }
+            lane_filter = 2;
+        }
+        if (spec && !use_lanes && !mixed) {
             // back on the usual path, where the draft model reads every batch: it must not meet a prompt it has not seen
             for (auto & slot : slots) {
                 if (!slot.lane_dirty) {
@@ -3930,9 +3967,11 @@ private:
             scoped_timer t(t_pre_decode, n_pre_decode);
             lane_mode = use_lanes;
             pre_decode();
-            lane_mode = false;
+            lane_mode   = false;
+            lane_filter = 0;
         } catch (const std::exception & e) {
-            lane_mode = false;
+            lane_mode   = false;
+            lane_filter = 0;
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
 
@@ -4355,6 +4394,9 @@ private:
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
+            if (lane_filter == 1) {
+                return; // a lane step has no slots that write
+            }
 
             if (slot.audio_stream && !slot_audio_step(slot)) {
                 return; // waiting for audio, or the stream ended
@@ -4510,6 +4552,9 @@ private:
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                    return;
+                }
+                if (lane_filter != 0 && lane_task(slot) != (lane_filter == 1)) {
                     return;
                 }
 

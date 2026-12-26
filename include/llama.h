@@ -1222,7 +1222,8 @@ extern "C" {
 
     // (local) pause = true: no layer inputs are extracted until pause = false brings the selection back. For decodes whose
     // tokens a draft model will not read (see LLAMA_SERVER_LANES). Each change reserves the graphs again.
-    LLAMA_API void llama_set_embeddings_layer_inp_paused(struct llama_context * ctx, bool pause);
+    // reserve = false: the graphs are not reserved again (the reserve made with the selection on covers the smaller graphs)
+    LLAMA_API void llama_set_embeddings_layer_inp_paused(struct llama_context * ctx, bool pause, bool reserve);
 
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
