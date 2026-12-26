@@ -2568,6 +2568,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
+    // (local) GGML_SCHED_COPIES=<n>: fewer copies of the split inputs than the compiled maximum. Each copy holds the inputs of one
+    // step in flight (with a large context mostly the attention masks), so this is a large part of the compute buffers
+    if (parallel) {
+        const char * v = getenv("GGML_SCHED_COPIES");
+        if (v != NULL && atoi(v) >= 2 && atoi(v) <= GGML_SCHED_MAX_COPIES) {
+            sched->n_copies = atoi(v);
+        }
+    }
 
     ggml_backend_sched_set_graph_size(sched, graph_size);
 
