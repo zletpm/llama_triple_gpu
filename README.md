@@ -32,8 +32,10 @@ Measured on one Windows 11 PC (RTX 5090 Laptop + RTX 5070 Ti + RTX 5080) with th
 | **This fork, 3 cards** | **about 2,300** |
 | This fork, 2 cards (a small gain) | about 1,500 |
 
+- **Reading in the batch job:** about 8,000–8,900 new prompt tokens per second in total (official: about 4,500 on three cards, 5,650 on two).
 - **One long prompt:** about 7,400 tokens per second (official: about 3,900 on three cards, 4,800 on two).
 - **Writing, one request:** about 36 tokens per second (official: 35 on three cards, 42 on two). Equal, not faster.
+- **Writing, many requests at once:** about 600 tokens per second in total with 62 writers (8 writers: about 230, 16: about 320, 32: about 480).
 - **Chat plus batch job:** chat alone about 75 tokens per second with the draft model; with a batch job running, about 30 per chat (two at a time) and about 1,000 batch requests per minute. Before this was built, such a chat got about 1 token per second.
 - Answers stayed within normal run-to-run noise. 20,000 requests in a row ran without an error.
 
@@ -75,8 +77,10 @@ Exact numbers, how it works and tuning: [docs/triple-gpu/TRIPLE_GPU.md](docs/tri
 | **本分支，3 张卡** | **约 2,300** |
 | 本分支，2 张卡（提升很小） | 约 1,500 |
 
+- **批量任务的读入：** 合计约 8,000–8,900 个新读入 token/秒（官方三卡约 4,500，两卡约 5,650）。
 - **单条长提示：** 读入约 7,400 token/秒（官方三卡约 3,900，两卡约 4,800）。
 - **写字，单个请求：** 约 36 token/秒（官方三卡 35，两卡 42）。持平，没有变快。
+- **写字，多个请求同时：** 62 路合计约 600 token/秒（8 路约 230，16 路约 320，32 路约 480）。
 - **聊天加批量任务：** 用草稿模型时单独聊天约 75 token/秒；批量任务同时在跑时，每个聊天约 30 token/秒（同时两个），批量约 1,000 个请求/分钟。做这个功能之前，这种情况下聊天只有约 1 token/秒。
 - 答案在正常的重跑波动之内。连续 20,000 个请求没有报错。
 

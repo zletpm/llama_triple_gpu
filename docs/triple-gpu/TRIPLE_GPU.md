@@ -64,7 +64,7 @@ A single prompt of about 30,900 tokens.
 | Official, 3 cards | 35 tok/s | 228 tok/s |
 | Fork, 3 cards | 36 tok/s | 231 tok/s |
 
-Fork, more writers (total, prompt reading included): 16 → 318 tok/s, 32 → 477 tok/s, 62 → 514 tok/s.
+Fork, more writers (total, prompt reading included): 16 → 318 tok/s, 32 → 477 tok/s, 62 → 514 tok/s. With short prompts (about 60 tokens) and 300 written tokens each, 62 writers reach 592–610 tok/s in total, about 100 ms per step; the simplest sampling gives the same, so the cards limit it: a writing step has to pass through all three cards in turn.
 
 Writing is equal to the official build on the same cards, not faster. Two cards write faster than three. An earlier version of this fork wrote slower (24 tok/s for one request); this was fixed by reusing the graph for small steps and sending small steps the usual way.
 
