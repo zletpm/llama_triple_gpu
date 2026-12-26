@@ -1181,6 +1181,9 @@ protected:
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
 
+    // (local) false if store_context_features() reads the rows of one sequence from the last decode
+    virtual bool inject_can_merge() const { return true; }
+
 public:
     ~common_speculative_impl_draft_dflash() override {
         auto * ctx_dft = this->params.ctx_dft;
@@ -1249,6 +1252,90 @@ public:
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+
+        // (local) LLAMA_DFLASH_MERGE_INJECT=1: when several sequences write at the same time, their rows are injected with one
+        // decode of the draft model, not with one decode per sequence (each of them costs a round trip to the device)
+        static const bool merge_inject = [] { const char * v = getenv("LLAMA_DFLASH_MERGE_INJECT"); return v != nullptr && atoi(v) != 0; }();
+        if (merge_inject && inject_can_merge()) {
+            struct part { llama_seq_id seq_id; int32_t beg; int32_t n; };
+            std::vector<part> parts;
+            int32_t total = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                if (has_embeddings && n_rows > 1 && pos_pinned) {
+                    continue;
+                }
+                int32_t start_offset = 0;
+                if (swa_bound > 0) {
+                    const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                    start_offset = n_rows;
+                    while (start_offset > 0 &&
+                            (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                        --start_offset;
+                    }
+                    if (start_offset < n_rows) {
+                        const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                        const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                        if (p_last >= 0 && p_first != p_last + 1) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                        }
+                    }
+                }
+                if (start_offset < n_rows) {
+                    parts.push_back({ seq_id, i_batch_beg[seq_id] + start_offset, n_rows - start_offset });
+                    total += n_rows - start_offset;
+                }
+            }
+            if (parts.empty()) {
+                return true;
+            }
+            if (parts.size() > 1 && total <= n_ubatch) {
+                batch_inject.clear();
+                if (use_dev_features) {
+                    for (const auto & pt : parts) {
+                        for (int32_t i = 0; i < pt.n; ++i) {
+                            const llama_pos p          = batch_in.tokens[pt.beg + i].pos[0];
+                            const llama_pos pos_arr[4] = { p, p, p, 0 };
+                            batch_inject.add_embd_row(pt.beg + i, pos_arr, pt.seq_id, false);
+                        }
+                    }
+                } else {
+                    features_buf.resize((size_t) total * n_embd_enc);
+                    for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                        const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                        if (!layer) {
+                            GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+                        }
+                        int32_t r = 0;
+                        for (const auto & pt : parts) {
+                            for (int32_t i = 0; i < pt.n; ++i, ++r) {
+                                std::memcpy(features_buf.data() + (size_t) r * n_embd_enc + k * (size_t) n_embd_tgt,
+                                            layer + (size_t) (pt.beg + i) * n_embd_tgt, (size_t) n_embd_tgt * sizeof(float));
+                            }
+                        }
+                    }
+                    int32_t r = 0;
+                    for (const auto & pt : parts) {
+                        for (int32_t i = 0; i < pt.n; ++i, ++r) {
+                            const llama_pos p          = batch_in.tokens[pt.beg + i].pos[0];
+                            const llama_pos pos_arr[4] = { p, p, p, 0 };
+                            batch_inject.add_embd({ features_buf.data() + (size_t) r * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, pt.seq_id, false);
+                        }
+                    }
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (rc != 0) {
+                    LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (merged, n_tokens=%d, sequences=%d)\n", __func__, rc, (int) total, (int) parts.size());
+                    return false;
+                }
+                return true;
+            }
+            // one sequence, or too many rows for one decode: the usual way below
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
@@ -1492,6 +1579,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
+    bool inject_can_merge() const override { return !has_markov_context; }
+
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         if (!has_markov_context) {
             return;
