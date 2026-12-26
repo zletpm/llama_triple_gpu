@@ -1090,6 +1090,14 @@ protected:
                 GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
             }
+            // (local) LLAMA_DFLASH_SWA_BOUND=1: also for the other heads whose layers all have a window, the rows that the window
+            // can no longer reach are not injected (a long prompt is then read without the draft model, except its end)
+            if (const char * v = getenv("LLAMA_DFLASH_SWA_BOUND")) {
+                if (atoi(v) != 0 && swa_bound == 0 && n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft)) {
+                    swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+                    LOG_INF("%s: - rows older than %d positions are not injected\n", __func__, swa_bound);
+                }
+            }
         }
 
         const int32_t n_draft_max = opt.n_draft_max;
@@ -3312,6 +3320,12 @@ common_speculative_init_result::common_speculative_init_result(
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
+
+    // (local) LLAMA_DRAFT_SWA_FULL=0: the draft context keeps only its attention window, also when the target runs with --swa-full
+    // (a DFlash head with a window of 2,048 tokens then needs no cache for the whole target context)
+    if (const char * v = getenv("LLAMA_DRAFT_SWA_FULL")) {
+        cparams.swa_full = atoi(v) != 0;
+    }
 
     std::string model_path;
     if (has_draft) {
