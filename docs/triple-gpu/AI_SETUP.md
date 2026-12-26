@@ -29,12 +29,15 @@ You are an AI coding assistant. Your user has a Windows PC with 2 or 3 NVIDIA ca
 
 From a "x64 Native Tools Command Prompt for VS" (or after running `vcvars64.bat`):
 
-    cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
-    cmake --build build --config Release -j 8 --target llama-server
+    cmake -G Ninja -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --config Release -j 16 --target llama-server
 
-- The build takes 5 to 30 minutes. The CUDA file is the slow part.
+- The authors ran exactly these two commands on a fresh clone (plus `-DLLAMA_USE_PREBUILT_UI=OFF`, see below): 4.5 minutes on a 24-thread CPU, and the result ran the three-card test at full speed. Ninja comes with Visual Studio; without `-G Ninja` CMake uses the Visual Studio generator, which was not tried.
+- By default the build downloads the chat web page from llama.cpp's own storage. Add `-DLLAMA_USE_PREBUILT_UI=OFF` to build without the web page and without that download.
+- The CUDA file is the slow part.
 - This is the normal llama.cpp CUDA build. If it fails, the llama.cpp build guide (`docs/build.md`) applies unchanged.
-- The authors built with the scripts in `docs/triple-gpu/tools/` (`build-cuda.cmd`, `build-server.cmd`), which build only for RTX 50 cards and reuse the CPU libraries of an official release. The two plain commands above were not run by the authors in exactly this form.
+- The scripts in `docs/triple-gpu/tools/` (`build-cuda.cmd`, `build-server.cmd`) are the authors' own faster build for RTX 50 cards only. You do not need them.
+- The program needs NVIDIA's CUDA runtime files (`cudart64_*.dll`, `cublas64_*.dll`, `cublasLt64_*.dll`) on the PATH or next to `llama-server.exe`; they are in the `bin` folder of the CUDA toolkit.
 - The result is `build\bin\llama-server.exe` (with Visual Studio generators: `build\bin\Release\`).
 
 ## Step 4: start the server with the switches on
@@ -119,12 +122,15 @@ More detail: [TRIPLE_GPU.md](TRIPLE_GPU.md).
 
 在 "x64 Native Tools Command Prompt for VS" 里（或先运行 `vcvars64.bat`）：
 
-    cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
-    cmake --build build --config Release -j 8 --target llama-server
+    cmake -G Ninja -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --config Release -j 16 --target llama-server
 
-- 编译要 5 到 30 分钟，慢的是 CUDA 那个文件。
+- 作者在一份新取的源码上原样跑过这两条命令（另加了 `-DLLAMA_USE_PREBUILT_UI=OFF`，见下）：24 线程的 CPU 上用了 4.5 分钟，编出的程序跑三卡测试是全速。Ninja 随 Visual Studio 自带；不写 `-G Ninja` 时 CMake 用 Visual Studio 生成器，那种没试过。
+- 默认编译时会从 llama.cpp 自己的存储下载聊天网页。加上 `-DLLAMA_USE_PREBUILT_UI=OFF` 就不带网页、也不下载。
+- 慢的是 CUDA 那个文件。
 - 这就是 llama.cpp 普通的 CUDA 编译。失败的话，llama.cpp 的编译说明（`docs/build.md`）照样适用。
-- 作者是用 `docs/triple-gpu/tools/` 里的脚本编译的（`build-cuda.cmd`、`build-server.cmd`），只针对 RTX 50 系显卡，并沿用官方发布版的 CPU 库。上面这两条普通命令，作者没有按这个写法原样运行过。
+- `docs/triple-gpu/tools/` 里的脚本（`build-cuda.cmd`、`build-server.cmd`）是作者自己用的、只针对 RTX 50 系显卡的更快编法，你用不着。
+- 程序需要英伟达的 CUDA 运行库（`cudart64_*.dll`、`cublas64_*.dll`、`cublasLt64_*.dll`）在 PATH 里或放在 `llama-server.exe` 旁边；它们在 CUDA 工具包的 `bin` 文件夹里。
 - 结果是 `build\bin\llama-server.exe`（用 Visual Studio 生成器时在 `build\bin\Release\`）。
 
 ## 第 4 步：打开开关启动服务
