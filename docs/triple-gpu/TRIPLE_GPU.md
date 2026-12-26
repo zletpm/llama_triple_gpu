@@ -141,7 +141,19 @@ In `tools/`. Fill in the `<...>` placeholders first.
 - Linux.
 - AMD (HIP) and MUSA, including whether the changed file still builds there.
 - More than 3 GPUs.
-- Text generation speed and chat speed.
+- Chat speed and long conversations.
+
+## Reading and writing speed of single requests
+
+Measured 2026-12-26 on the same PC and model, 64 slots, no draft model. "Read": one prompt of about 30,900 tokens alone. "Write": 300 tokens, one request alone, and 8 requests at once (total).
+
+| Setup | Read | Write, one request | Write, 8 at once |
+|---|---|---|---|
+| Official b13517, 2 cards | 4,842 tok/s | 42 tok/s | 270 tok/s |
+| Official b13517, 3 cards | 3,943 tok/s | 35 tok/s | 228 tok/s |
+| This fork, 3 cards, all switches on | 6,658 tok/s | 24 tok/s | 155 tok/s |
+
+Writing is about 30% slower than the official build on the same three cards. The likely causes, not measured one by one: `LLAMA_GRAPH_REUSE_DISABLE=1` builds the graph again for every token, and CUDA graphs are off on the cards with a feeding thread. Use the switches for work that reads much and writes little.
 - One single long prompt.
 - Other models, vision, speculative decoding.
 - `test-backend-ops`, `llama-bench`, `llama-perplexity`.

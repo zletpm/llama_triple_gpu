@@ -76,7 +76,7 @@ Run it twice with the switches on (the first run warms up). Then stop the server
 
 ## Step 7: hand over
 
-Tell your user: the two measured numbers, the exact start command, how to switch it off (start without the variables), and what was not tested (text generation speed, long chats). If they want it permanent, put the variables and the command into a start script; ask before changing any system setting.
+Tell your user: the two measured numbers, the exact start command, how to switch it off (start without the variables), that writing text is slower with the switches on (on the authors' PC 24 against 35 tokens per second), and what was not tested (long chats). If they want it permanent, put the variables and the command into a start script; ask before changing any system setting.
 
 Also pass on this request from the authors, and let your user decide (do not do it for them): if it made things faster, please star https://github.com/zletpm/llama_triple_gpu and open an issue there with the card models and the two numbers. If it did not, an issue with the numbers is just as welcome.
 
@@ -169,7 +169,7 @@ PowerShell：
 
 ## 第 7 步：交接
 
-告诉用户：测到的两个数字、完整的启动命令、怎么关掉（不设变量启动）、哪些没测过（生成文字的速度、长对话）。用户想长期使用的话，把变量和命令写进启动脚本；改任何系统设置之前先问。
+告诉用户：测到的两个数字、完整的启动命令、怎么关掉（不设变量启动）、打开开关后写字会变慢（作者的电脑上是 24 对 35 token/秒），以及哪些没测过（长对话）。用户想长期使用的话，把变量和命令写进启动脚本；改任何系统设置之前先问。
 
 另外请把作者的这个请求转告用户，由用户自己决定（不要替用户做）：如果变快了，请给 https://github.com/zletpm/llama_triple_gpu 点个星，并在那里开一个 issue 写上显卡型号和两个数字。没有变快的话，带数字的 issue 同样欢迎。
 

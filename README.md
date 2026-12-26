@@ -1,7 +1,7 @@
 # llama.cpp triple-GPU fork / 三显卡分支
 
-**About 2× faster than official llama.cpp on three NVIDIA cards (Windows, CUDA).**
-**三张 NVIDIA 显卡上比官方 llama.cpp 快约 2 倍（Windows，CUDA）。**
+**Reads prompts about 2× faster than official llama.cpp on three NVIDIA cards (Windows, CUDA).** Based on [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517.
+**三张 NVIDIA 显卡上读提示比官方 llama.cpp 快约 2 倍（Windows，CUDA）。** 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517。
 
 ## One-click setup: copy this to your AI assistant / 一键部署：复制到你的 AI 助手
 
@@ -42,7 +42,7 @@ That is about 2× the official build on the same three cards and about 1.6× its
 
 The log must say `pipeline parallelism enabled`. Everything is off unless you set the variables.
 
-**Limits.** Tested on one PC, one model, Windows + CUDA only. Measured: reading prompts with many requests at once. Not measured: text generation speed, Linux, AMD. Exact numbers, how it works and what was not tested: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-gpu/TRIPLE_GPU.md).
+**Limits.** Tested on one PC, one model, Windows + CUDA only. The gain is in reading prompts: one long prompt alone is read at about 6,700 tokens per second (official: about 3,900 on three cards, 4,800 on two). **Writing text is slower with the switches on**: about 24 tokens per second for one request (official: 35 on three cards, 42 on two). So use it for jobs that read much and write little. Not tested: Linux, AMD. Exact numbers, how it works and what was not tested: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-gpu/TRIPLE_GPU.md).
 
 **If it works for you:** please star the repository and open an issue with your card models and your before/after numbers. Results from other PCs are what this project needs most — so far it was measured on one.
 
@@ -71,7 +71,7 @@ The log must say `pipeline parallelism enabled`. Everything is off unless you se
 
 日志里要出现 `pipeline parallelism enabled`。不设这些变量就全部不生效。
 
-**限制。** 只在一台电脑、一个模型、Windows + CUDA 上测过。测的是：同时很多请求时读提示的速度。没测：生成文字的速度、Linux、AMD。精确数字、原理和没测的内容见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。
+**限制。** 只在一台电脑、一个模型、Windows + CUDA 上测过。提升在读提示上：单独一条长提示的读入速度约 6,700 token/秒（官方三卡约 3,900，两卡约 4,800）。**打开开关后，写字反而变慢**：单个请求约 24 token/秒（官方三卡 35，两卡 42）。所以它适合读得多、写得少的任务。没测：Linux、AMD。精确数字、原理和没测的内容见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。
 
 **如果对你有用：** 请给仓库点个星，并开一个 issue 写上你的显卡型号和前后速度。别的电脑上的结果是这个项目最需要的——目前只在一台电脑上测过。
 
