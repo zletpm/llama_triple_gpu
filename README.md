@@ -44,6 +44,8 @@ The log must say `pipeline parallelism enabled`. Everything is off unless you se
 
 **Limits.** Tested on one PC, one model, Windows + CUDA only. Measured: reading prompts with many requests at once. Not measured: text generation speed, Linux, AMD. Exact numbers, how it works and what was not tested: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-gpu/TRIPLE_GPU.md).
 
+**If it works for you:** please star the repository and open an issue with your card models and your before/after numbers. Results from other PCs are what this project needs most — so far it was measured on one.
+
 ## 中文
 
 **你有没有这个问题？** 你有 2 到 3 张 NVIDIA 显卡，但 llama.cpp 读提示时每张卡的占用都远低于 100%，或者多加一张卡反而更慢。在 Windows 上，几张卡大部分时间是轮流干活。这个分支让它们同时干活。
@@ -70,6 +72,8 @@ The log must say `pipeline parallelism enabled`. Everything is off unless you se
 日志里要出现 `pipeline parallelism enabled`。不设这些变量就全部不生效。
 
 **限制。** 只在一台电脑、一个模型、Windows + CUDA 上测过。测的是：同时很多请求时读提示的速度。没测：生成文字的速度、Linux、AMD。精确数字、原理和没测的内容见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。
+
+**如果对你有用：** 请给仓库点个星，并开一个 issue 写上你的显卡型号和前后速度。别的电脑上的结果是这个项目最需要的——目前只在一台电脑上测过。
 
 ## Credits / 致谢
 **Lei Zeng (GitHub zletpm) — project lead.** He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.<br>
