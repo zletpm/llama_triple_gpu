@@ -1083,6 +1083,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         return { ret->id, false };
     }
 
+    // (local) batch requests stay out of the prompt cache: a one-token request, and with LLAMA_DRAFT_SLOTS every slot
+    // behind the draft slots, neither saves the state it replaces nor loads one
+    if (task.params.n_predict == 1 || (n_draft_slots > 0 && ret->id >= n_draft_slots)) {
+        return { ret->id, false };
+    }
+
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
     update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);

@@ -1259,6 +1259,11 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // (local) with LLAMA_DRAFT_SLOTS only the draft slots (chat) use the prompt cache, the batch slots never do
+    static bool slot_uses_prompt_cache(const server_slot & slot) {
+        return server_draft_slots() <= 0 || slot.id < server_draft_slots();
+    }
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
@@ -1266,7 +1271,7 @@ private:
         }
 
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
+            if (!slot.is_processing() && slot_uses_prompt_cache(slot)) {
                 slot.prompt_save(*prompt_cache);
             }
         }
@@ -2132,7 +2137,7 @@ private:
         }
 
         for (auto & slot : slots) {
-            if (slot.id != id_slot_keep && !slot.is_processing()) {
+            if (slot.id != id_slot_keep && !slot.is_processing() && slot_uses_prompt_cache(slot)) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
                 if (slot.prompt_save(*prompt_cache)) {
