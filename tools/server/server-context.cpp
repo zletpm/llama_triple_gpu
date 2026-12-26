@@ -1227,6 +1227,7 @@ private:
     int32_t lane_next  = 0;
     bool    lane_mode  = false; // a lane decode is being prepared or queued
     bool    lane_feat_paused = false;
+    bool    lane_any_task = false; // this round has lane requests
     bool    lane_reserved_on = false;
     bool    decode_async = false; // decode(): submit only, decode_finish() does the rest after llama_output_wait()
     bool    decode_async_has_output = false;
@@ -3926,10 +3927,23 @@ private:
         const bool use_lanes = lanes_usable();
         bool mixed = false;
         bool mixed_fallback = false;
+        lane_any_task = false;
         if (!use_lanes && lanes_mixed && n_lanes >= 2) {
+            bool any_reader = false, any_other = false;
             for (const auto & slot : slots) {
-                mixed = mixed || (slot.is_processing() && lane_task(slot));
+                if (!slot.is_processing()) {
+                    continue;
+                }
+                if (lane_task(slot)) {
+                    lane_any_task = true;
+                } else if (lane_reader(slot)) {
+                    any_reader = true;
+                } else {
+                    any_other = true;
+                }
             }
+            // a long prompt alone is read the usual way, in large batches
+            mixed = lane_any_task || (any_reader && any_other);
         }
         while (!use_lanes && !mixed && !lanes_pending.empty()) {
             lane_finish();
@@ -4177,6 +4191,39 @@ private:
             s.logit_bias.empty() && !s.ignore_eos && s.reasoning_budget_tokens < 0 && !s.reasoning_control && !s.backend_sampling;
     }
 
+    static int32_t draft_tail_tokens() {
+        static const int32_t n = [] { const char * v = getenv("LLAMA_SERVER_DRAFT_TAIL"); return v ? std::max(0, atoi(v)) : 0; }();
+        return n;
+    }
+
+    // (local) a request that still reads a long prompt and is far from its end: the next chunk has no output and the draft model
+    // does not read it, so it can be queued like a lane step while other requests write
+    bool lane_reader(const server_slot & slot) const {
+        if (!slot.is_processing() || slot.task == nullptr || lane_task(slot)) {
+            return false;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.state != SLOT_STATE_PROCESSING_PROMPT) {
+            return false;
+        }
+        if (slot.task->is_parent() || slot.task->is_child() || slot.need_embd() || !slot.lora.empty()) {
+            return false;
+        }
+        if (slot.spec != nullptr && draft_tail_tokens() <= 0) {
+            return false; // the draft model reads the whole prompt
+        }
+        const int32_t n_done = slot.prompt.n_tokens();
+        if (slot.task->tokens[n_done] == LLAMA_TOKEN_NULL) {
+            return false; // an image or audio chunk comes next
+        }
+        const int32_t tail = (slot.spec != nullptr ? draft_tail_tokens() : 0) + 2*(int32_t) llama_n_ubatch(ctx_tgt);
+        return slot.task->n_tokens() - n_done > tail;
+    }
+
+    // the requests of the queued step: lane requests and long prompts being read
+    bool lane_side(const server_slot & slot) const {
+        return lane_task(slot) || lane_reader(slot);
+    }
+
     bool lanes_usable() const {
         if (n_lanes < 2) {
             return false;
@@ -4228,7 +4275,7 @@ private:
 
         int32_t row = 0;
         for (int32_t i = 0; i < batch.size(); i++) {
-            if (slots[batch.tokens[i].id_slot].spec) { slots[batch.tokens[i].id_slot].lane_dirty = true; } // only slots that draft
+            if (slots[batch.tokens[i].id_slot].spec && lane_task(slots[batch.tokens[i].id_slot])) { slots[batch.tokens[i].id_slot].lane_dirty = true; } // lane requests on slots that draft; a long prompt read here goes on the usual way
             if (!batch.tokens[i].output) {
                 continue;
             }
@@ -4649,9 +4696,17 @@ private:
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                     return;
                 }
-                if (lane_filter != 0 && lane_task(slot) != (lane_filter == 1)) {
+                if (lane_filter != 0 && lane_side(slot) != (lane_filter == 1)) {
                     return;
                 }
+                // a long prompt in a queued step: at most one ubatch, half of it next to lane requests
+                // LLAMA_SERVER_READER_CHUNK=<n>: tokens of a long prompt per queued step (default: one ubatch). Smaller = the
+                // requests that write wait less and the prompt is read more slowly
+                static const int32_t reader_chunk = [] { const char * v = getenv("LLAMA_SERVER_READER_CHUNK"); return v ? std::max(16, atoi(v)) : 0; }();
+                const int32_t n_reader = std::min((int32_t) llama_n_ubatch(ctx_tgt), reader_chunk > 0 ? reader_chunk : (int32_t) llama_n_ubatch(ctx_tgt));
+                const int32_t n_fill_max = (lane_filter == 1 && !lane_task(slot))
+                    ? std::min(n_batch, batch.size() + n_reader/(lane_any_task ? 2 : 1))
+                    : n_batch;
 
                 // check if we can batch this slot with the previous one
                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
@@ -5134,7 +5189,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_fill_max) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5444,7 +5499,7 @@ private:
         // (local) LLAMA_SERVER_DRAFT_TAIL=<n>: the draft model only reads the last n tokens of a prompt (a DFlash head with a
         // window of 2,047 tokens cannot reach further back). A batch that lies wholly before that part is decoded without the
         // layer inputs for the draft model, and the draft model does not process it. 0 = off
-        static const int32_t draft_tail = [] { const char * v = getenv("LLAMA_SERVER_DRAFT_TAIL"); return v ? std::max(0, atoi(v)) : 0; }();
+        const int32_t draft_tail = draft_tail_tokens();
         bool skip_spec = false;
         if (spec && !lane_mode && draft_tail > 0 && !batch.has_embd()) {
             skip_spec = true;
