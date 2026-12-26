@@ -1187,6 +1187,9 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #ifndef GGML_SCHED_MAX_COPIES
 #define GGML_SCHED_MAX_COPIES 4
 #endif
+// (local) three devices: with 4 the first device runs out of work
+#undef GGML_SCHED_MAX_COPIES
+#define GGML_SCHED_MAX_COPIES 8
 
 struct ggml_backend_sched_split_input {
     struct ggml_tensor * tensor;
@@ -2397,11 +2400,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
+        // (local) the user inputs first: their copy is synchronous, and behind a copy that waits for another device it holds this
+        // thread until that device is done (seen on Windows), so the devices work one after the other. GGML_SCHED_INPUTS_FIRST=0: old order
+        static const bool inputs_first = [] { const char * v = getenv("GGML_SCHED_INPUTS_FIRST"); return v == NULL || atoi(v) != 0; }();
+        for (int pass = 0; pass < (inputs_first ? 2 : 1); pass++) {
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
+            if (inputs_first && ((input->flags & GGML_TENSOR_FLAG_INPUT) != 0) != (pass == 0)) {
+                continue;
+            }
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
             }
+        }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
