@@ -1230,6 +1230,7 @@ private:
     bool    lane_reserved_on = false;
     bool    decode_async = false; // decode(): submit only, decode_finish() does the rest after llama_output_wait()
     bool    decode_async_has_output = false;
+    bool    decode_skip_spec = false; // the last decode() was a batch the draft model does not read
     int     lane_filter = 0; // pre_decode(): 0 all slots, 1 only the slots with a lane request, 2 only the others
     // LLAMA_SERVER_LANES_MIXED=1: while other requests run, the lane requests stay on the pipeline (each round: a lane step, then the others)
     const bool lanes_mixed = [] { const char * v = getenv("LLAMA_SERVER_LANES_MIXED"); return v && atoi(v) != 0; }();
@@ -5432,6 +5433,32 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // (local) LLAMA_SERVER_DRAFT_TAIL=<n>: the draft model only reads the last n tokens of a prompt (a DFlash head with a
+        // window of 2,047 tokens cannot reach further back). A batch that lies wholly before that part is decoded without the
+        // layer inputs for the draft model, and the draft model does not process it. 0 = off
+        static const int32_t draft_tail = [] { const char * v = getenv("LLAMA_SERVER_DRAFT_TAIL"); return v ? std::max(0, atoi(v)) : 0; }();
+        bool skip_spec = false;
+        if (spec && !lane_mode && draft_tail > 0 && !batch.has_embd()) {
+            skip_spec = true;
+            for (int i = off; i < off + batch.view.size() && skip_spec; ++i) {
+                const auto & t    = batch.tokens[i];
+                const auto & slot = slots[t.id_slot];
+                if (!slot.spec) {
+                    continue; // a slot without the draft model
+                }
+                if (!t.is_prompt || !slot.task || slot.task->n_tokens() - (int32_t) t.pos[0] <= draft_tail) {
+                    skip_spec = false;
+                }
+            }
+        }
+        if (!lane_mode) {
+            decode_skip_spec = skip_spec;
+        }
+        const bool pause_now = skip_spec && !lane_feat_paused;
+        if (pause_now) {
+            lane_pause(true);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5441,6 +5468,9 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (pause_now) {
+            lane_pause(false); // the graph of this batch is built, the next ones extract again
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -5523,7 +5553,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec && !lane_mode) { // lane requests write one token and never draft
+        if (spec && !lane_mode && !decode_skip_spec) { // lane requests write one token and never draft
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
