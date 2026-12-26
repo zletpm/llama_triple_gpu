@@ -2401,8 +2401,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
         // (local) the user inputs first: their copy is synchronous, and behind a copy that waits for another device it holds this
-        // thread until that device is done (seen on Windows), so the devices work one after the other. GGML_SCHED_INPUTS_FIRST=0: old order
-        static const bool inputs_first = [] { const char * v = getenv("GGML_SCHED_INPUTS_FIRST"); return v == NULL || atoi(v) != 0; }();
+        // thread until that device is done (seen on Windows), so the devices work one after the other. GGML_SCHED_INPUTS_FIRST=1 turns this on, the default is the upstream order
+        static const bool inputs_first = [] { const char * v = getenv("GGML_SCHED_INPUTS_FIRST"); return v != NULL && atoi(v) != 0; }();
         for (int pass = 0; pass < (inputs_first ? 2 : 1); pass++) {
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
@@ -2572,6 +2572,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     // step in flight (with a large context mostly the attention masks), so this is a large part of the compute buffers
     if (parallel) {
         const char * v = getenv("GGML_SCHED_COPIES");
+        sched->n_copies = 4; // as upstream; the compiled maximum is larger so that the variable can raise it
         if (v != NULL && atoi(v) >= 2 && atoi(v) <= GGML_SCHED_MAX_COPIES) {
             sched->n_copies = atoi(v);
         }

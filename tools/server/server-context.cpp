@@ -1227,6 +1227,7 @@ private:
     int32_t lane_next  = 0;
     bool    lane_mode  = false; // a lane decode is being prepared or queued
     bool    lane_feat_paused = false;
+    bool    lane_reserved_on = false;
     bool    decode_async = false; // decode(): submit only, decode_finish() does the rest after llama_output_wait()
     bool    decode_async_has_output = false;
     int     lane_filter = 0; // pre_decode(): 0 all slots, 1 only the slots with a lane request, 2 only the others
@@ -4143,7 +4144,11 @@ private:
     void lane_pause(bool pause) {
         static const int mode = [] { const char * v = getenv("LLAMA_SERVER_LANES_PAUSE"); return v ? atoi(v) : 1; }();
         if (mode != 0) {
-            llama_set_embeddings_layer_inp_paused(ctx_tgt, pause, mode == 2);
+            // the first time the extraction comes back, the graphs are reserved with it: if the first decodes of the server were
+            // lane steps, the reserve was made without it, and the draft model then gets worse rows (chat 50 instead of 76 tok/s)
+            const bool reserve = mode == 2 || (!pause && !lane_reserved_on);
+            lane_reserved_on = lane_reserved_on || !pause;
+            llama_set_embeddings_layer_inp_paused(ctx_tgt, pause, reserve);
         }
     }
 

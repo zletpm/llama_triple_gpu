@@ -2,6 +2,12 @@
 
 分支 `triple-gpu`，基于 llama.cpp b13517（提交 075e6c75d）。English: [TRIPLE_GPU.md](TRIPLE_GPU.md)
 
+一个 `llama-server`：
+
+1. 读提示时所有显卡同时干活；
+2. 写字和官方版在同样显卡上一样快；
+3. 可以在少数几个通道上挂草稿模型用来聊天，同时其余通道在流水线上跑"只要 1 个 token"的批量任务。
+
 ## 我有没有这个问题？
 
 llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但在这里测的这台电脑上，几张卡大部分时间是轮流干活的。表现是：
@@ -13,151 +19,206 @@ llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但�
 
     nvidia-smi --query-gpu=index,utilization.gpu,power.draw --format=csv -l 1
 
-占用低也可能是别的原因，例如模型有一部分在 CPU 上跑。我们测的是很多请求同时进行的情况；单条很长的提示没有测。
+占用低也可能是别的原因，例如模型有一部分在 CPU 上跑。
 
-## 能得到什么
+## 测试电脑
 
-| 配置 | 每分钟段落数 | 每秒新读入 token |
+只有一台电脑，所有数字都是 2026-12-26 测的。
+
+- Windows 11，CUDA 13.3，llama.cpp b13517。
+- 笔记本：RTX 5090 Laptop GPU（24 GB，175 W），外接 RTX 5070 Ti（16 GB）和 RTX 5080（16 GB），用 Thunderbolt 5 扩展坞。
+- 模型 Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0。
+
+## 批量任务
+
+1,000 个判断请求，每个约 500 token，各输出 1 个 token，64 个通道，上下文 262,144 token 共享。
+
+| 配置 | 每分钟请求数 | 每秒新读入 token |
 |---|---|---|
-| 官方 b13517，5070 Ti + 5080，流水线并行关 | 1,418 段/分钟 | 5,657 tok/s |
-| 官方 b13517，5070 Ti + 5080，流水线并行开 | 1,391 段/分钟 | 5,558 tok/s |
-| 官方 b13517，三张卡，流水线开 | 1,132 段/分钟 | 4,523 tok/s |
-| 官方 b13517，三张卡，流水线关 | 1,142 段/分钟 | 4,561 tok/s |
-| 本分支，两张卡，只改引擎 | 1,426–1,468 段/分钟 | 此处未记录 |
-| 本分支，两张卡，引擎 + 服务端改动 | 1,510 段/分钟 | 5,834 tok/s |
-| 本分支，三张卡，只改引擎 | 1,901 段/分钟 | 7,593 tok/s |
-| 本分支，三张卡，引擎 + 服务端改动（`LLAMA_SERVER_LANES=4`） | 2,297–2,307 段/分钟 | 约 8,900 tok/s |
+| 官方版，2 张卡 | 1,418 | 5,657 |
+| 官方版，3 张卡 | 1,132–1,142 | 4,523–4,561 |
+| 本分支，3 张卡，只改引擎 | 1,901 | 7,593 |
+| 本分支，3 张卡，引擎 + 服务端改动 | 2,297–2,321 | 约 8,900 |
+| 本分支，2 张卡，引擎 + 服务端改动 | 1,510 | 5,834 |
 
 - 用官方版，加第三张卡反而变慢。
-- 全部改动打开后：是官方版同样三张卡的 2.0 倍，是官方版最好设置（两张卡）的 1.6 倍。
-- 只用两张卡时，本分支和官方版差不多快。
-- `LLAMA_SERVER_LANES=8` 和 4 的速度一样。
+- 本分支三张卡：约为官方版同样显卡的 2.0 倍，约为官方版最好设置（两张卡）的 1.6 倍。
+- 两张卡提升很小（约 7%）。
+- 连续 20,000 个请求：489 秒，没有报错。
 
-- 三张卡加服务端改动连续跑 20,000 段（同样的 1,000 段重复 20 遍，所以每段只新读约 220 token）：489 秒，没有报错，没有漏答；20 遍里每一遍和参照结果相同的有 962–977/1,000。温度：外接卡 70 °C，笔记本 5090 87 °C。
+## 单条长提示
 
-### 答案一样吗？
+一条约 30,900 token 的提示。
 
-- 和官方版的一次参考结果相比，1,000 条里有 966–975 条相同。官方版自己跑两次，相同的是 968–970 条，所以差别在重跑波动范围内。
-- 打开服务端改动：1,000 条里 969–970 条相同。概率和原路径的差别，跟同一引擎跑两次的差别一样大（差值中位数 0.001）。
-- 在打开服务端改动的一次判断任务中途，两个普通聊天请求得到了正确回答。那次的速度是 2,056 段/分钟。
+| 配置 | 每秒读入 token |
+|---|---|
+| 官方版，2 张卡 | 4,842 |
+| 官方版，3 张卡 | 3,943 |
+| 本分支，3 张卡 | 7,382 |
 
-### 长时间运行
+## 写字，不用草稿模型
 
-连续 10,000 段（只改引擎，三张卡）：248 秒，没有错误。这次是把同样的 1,000 段重复了 10 遍，所以每条提示里已缓存的部分更多（每段新 token 是 177 个，而不是 240 个）。因此它的速度（2,424 段/分钟）更高。不要拿它和上表比较。
+| 配置 | 单个请求 | 8 个同时（合计） |
+|---|---|---|
+| 官方版，2 张卡 | 42 tok/s | 270 tok/s |
+| 官方版，3 张卡 | 35 tok/s | 228 tok/s |
+| 本分支，3 张卡 | 36 tok/s | 231 tok/s |
 
-## 怎么测的
+本分支，更多请求同时写（合计，含读提示时间）：16 个 → 318 tok/s，32 个 → 477 tok/s，62 个 → 514 tok/s。
 
-全部在同一台电脑上，2026-12-26，同一任务、同一客户端。
+写字和官方版在同样显卡上持平，没有更快。两张卡写字比三张卡快。本分支早先的版本写字更慢（单个请求 24 tok/s）；后来小步复用计算图、小步走原来的路径，已经修好。
 
-- 笔记本：RTX 5090 Laptop GPU（24 GB，175 W），外接 RTX 5070 Ti（16 GB）和 RTX 5080（16 GB），用 Thunderbolt 5 扩展坞。
-- Windows 11，CUDA 13.3.1。
-- 模型 Muse Glimmer 1.5 30B（NVFP4 GGUF），KV q8_0，上下文 262,144 token 共享（`--kv-unified`），64 个槽位，`-ub 512 -b 16384`，`-ctxcp 0 --swa-full`，不用草稿模型，不用视觉。三卡切分 `-ts 15,17,21`，双卡 `-ts 25,28`。
-- 任务：1,000 条判断题提示，每条约 500 token。同一个问题的提示开头相同，所以每条只有约 240 个新 token。每条输出 1 个 token，`n_probs` 20，温度 0。
-- 使用的文件：只改引擎的几行，`ggml-base.dll` 和 `ggml-cuda.dll` 由本分支编译，其余来自官方 b13517。服务端改动那一行，`llama-server.exe` 及其库（`llama-server-impl.dll`、`llama.dll`、`llama-common.dll`、`mtmd.dll`、`ggml*.dll`）由本分支编译，不带网页界面。
+## 带草稿模型（DFlash）
+
+用这个模型配套的草稿模型，放在 5090 上，每次猜 4 个 token。官方版带草稿模型没有测。
+
+| 情况 | 速度 |
+|---|---|
+| 一个请求在写 | 85–103 tok/s（接受率 57–81%） |
+| 4 个聊天客户端，2 个草稿通道（同时两个在写，其余排队） | 每个 76 tok/s |
+| 读一条 30,900 token 的提示 | 5,100–5,900 tok/s |
+
+读比不带草稿模型时慢，因为草稿模型也要读一遍。
+
+设了 `LLAMA_DRAFT_SLOTS=2` 后，写字的请求最多同时跑 2 个，再多的排队。
+
+## 聊天和批量任务同时跑
+
+作者的最终配置：上下文 450,000 token 共享，`-ts 16,19,18`，2 个草稿通道 + 62 个批量通道，4 份输入副本。显存占用：16.3 / 14.5 / 14.7 GB。
+
+| 情况 | 聊天 | 批量请求/分钟 |
+|---|---|---|
+| 只跑批量 | – | 2,100–2,180 |
+| 只聊天 | 75 tok/s | – |
+| 同时，默认 | 每个 31–32 tok/s（4 个聊天客户端，同时两个） | 约 1,000 |
+| 同时，`LLAMA_SERVER_LANES_PER_ROUND=2` | 20 tok/s | 1,306 |
+| 同时，`LLAMA_SERVER_LANES_PER_ROUND=3` | 17 tok/s | 1,586 |
+
+做这项工作之前，批量任务旁边的聊天只有约 1 tok/s。
+
+## 答案一样吗？
+
+每种设置下，1,000 条批量答案里有 962–977 条和参考结果相同。官方版自己重跑，相同的是 967–970 条。所以差别在重跑波动范围内。
 
 ## 怎么试用
 
 1. 取分支：`git clone -b triple-gpu https://github.com/zletpm/llama_triple_gpu`。
-2. 编译。我们用的编译脚本是 `tools/build-server.cmd`（Windows、Ninja、Visual Studio、CUDA）。它只为 RTX 50 系显卡编译（`CMAKE_CUDA_ARCHITECTURES=120a-real`），不带网页界面。填好 `<...>` 占位符后运行 `build-server.cmd configure`。其他代显卡和其他编译方法没有测过。
-3. 设三个环境变量（PowerShell）：
+2. 编译：见 [AI_SETUP.md](AI_SETUP.md) 第 3 步（就是 llama.cpp 普通的 CUDA 编译）。
+3. 启动服务：按层切分，所有层放到显卡上，不要加 `-ot` 规则，用下面两套设置之一。
+4. 看日志：必须有 `pipeline parallelism enabled`，并且**不能**出现 `retrying without pipeline parallelism`。
 
-       $env:GGML_CUDA_STAGED_COPY = '1'
-       $env:GGML_CUDA_FEEDER = '1'
-       $env:LLAMA_GRAPH_REUSE_DISABLE = '1'
+### 第一套：只跑批量任务
 
-4. 启动 `llama-server`：按层切分，所有层放到 GPU 上，不要加 `-ot` 规则：
+    $env:CUDA_DEVICE_ORDER = 'PCI_BUS_ID'
+    $env:GGML_CUDA_STAGED_COPY = '1'
+    $env:GGML_CUDA_FEEDER = '1'
+    $env:GGML_SCHED_INPUTS_FIRST = '1'
+    $env:LLAMA_GRAPH_REUSE_MAX_TOKENS = '64'
+    $env:LLAMA_SERVER_LANES = '4'
+    llama-server -m <MODEL.gguf> -ngl 99 -sm layer -ts <每张卡一个数> -np 64 --kv-unified -c 262144 -ub 512 -b 16384
 
-       llama-server -m <MODEL.gguf> -ngl 99 -sm layer -ts <每张卡一个数> -np 64 --kv-unified -c 262144 -ub 512 -b 16384
+上面的批量数字是用 `-ts 15,17,21`（三卡）、`-ts 25,28`（双卡）、`-ctk q8_0 -ctv q8_0 -ctxcp 0 --swa-full` 测的。
 
-5. 在日志里确认有 `pipeline parallelism enabled`。没有这一行，几张卡就没有按流水线运行。
-6. 可选，只适合每个请求只要 1 个 token 的批量任务（判断、分类）：启动服务前设 `$env:LLAMA_SERVER_LANES = '4'`。
+### 第二套：带草稿模型聊天 + 批量任务
 
-`tools/run-example.ps1` 用实测时的设置完成第 3、4 步。
+    # 先设上面批量那一套，再加：
+    $env:LLAMA_SERVER_LANES_MIXED = '1'
+    $env:LLAMA_SERVER_MIX_BATCH = '1024'
+    $env:LLAMA_DRAFT_SLOTS = '2'
+    $env:LLAMA_DRAFT_SWA_FULL = '0'
+    $env:LLAMA_DFLASH_SWA_BOUND = '1'
+    llama-server -m <MODEL.gguf> -md <DRAFT.gguf> --spec-type draft-dflash2 -ngld 99 -devd CUDA0 --spec-draft-n-max 4 `
+        -ngl 99 -sm layer -dev CUDA0,CUDA1,CUDA2 -ts 16,19,18 --fit off -fa on -ctk q8_0 -ctv q8_0 `
+        -c 450000 -np 64 --kv-unified -ub 512 -b 16384 --cache-ram 0 -ctxcp 0 --swa-full
+
+64、450000、2 和 `16,19,18` 是按作者的显卡定的，不是默认值；没设的参数用 llama.cpp 自己的默认值。
+
+### 批量客户端要怎么发请求
+
+只要 1 个 token 的请求：`n_predict` 1、`temperature` 0、不流式、无语法约束、无惩罚项。有草稿通道时，指定草稿通道以外的通道（这里是 `id_slot` 2 及以上；`judge.py --first-slot 2`）。没指定 `id_slot` 的请求由服务端分流：只要 1 个 token 的去其余通道，其他的去草稿通道。
 
 ## 开关一览
 
-| 环境变量 | 作用 |
-|---|---|
-| `GGML_CUDA_STAGED_COPY=1` | 显卡之间的拷贝经过锁页主机内存中转。 |
-| `GGML_CUDA_FEEDER=1` | 第一张卡之后的每张卡各有一个派活线程。图输入（每个不超过 24 MB）在所有 CUDA 卡上都改为排队写入。有派活线程的卡不使用 CUDA graph。只有同时设了 `GGML_CUDA_STAGED_COPY=1`，线程才会建立。 |
-| `LLAMA_GRAPH_REUSE_DISABLE=1` | llama.cpp 原有的开关。 |
-| `LLAMA_SERVER_LANES=<n>` | 服务端改动，n 为 2 到 8，默认关闭。见下文。 |
-| `GGML_CUDA_TIMELINE=<文件>` | 记录每张卡什么时候在算、主机什么时候在等。 |
-| `GGML_CUDA_STAGED_TRACE=1` | 每 32 次拷贝打印一次中转各步的主机耗时（调试用）。 |
-| `GGML_SCHED_INPUTS_FIRST=0` | 恢复原来的输入拷贝顺序。 |
+| 环境变量 | 作用 | 不设时 |
+|---|---|---|
+| `GGML_CUDA_STAGED_COPY=1` | 显卡之间的拷贝经过锁页主机内存中转。 | 关 |
+| `GGML_CUDA_FEEDER=1` | 第一张卡之后每张卡一个派活线程；图输入改为排队写入。只有同时设 `GGML_CUDA_STAGED_COPY=1` 才会建线程。 | 关 |
+| `GGML_CUDA_FEEDER_MIN_BYTES=<n>` | 从上一张卡来的输入小于这个值的步骤走原来的路径（这样写字不变慢）。0 = 从不。 | 1 MiB |
+| `LLAMA_GRAPH_REUSE_MAX_TOKENS=64` | 只有不超过 64 个 token 的步骤才复用上一步的计算图。用它代替 `LLAMA_GRAPH_REUSE_DISABLE=1`。 | 总是复用 |
+| `LLAMA_SERVER_LANES=<n>` | 2 到 8：只要 1 个 token 的请求按流水线跑。 | 关 |
+| `LLAMA_SERVER_LANES_MIXED=1` | 有其他请求时，批量请求仍走流水线。需要同时设 `LLAMA_SERVER_LANES`。 | 关 |
+| `LLAMA_SERVER_LANES_PER_ROUND=<n>` | 其他请求每走一轮，排几步批量（1–8）。越大批量越快、聊天越慢。 | 1 |
+| `LLAMA_SERVER_MIX_BATCH=<n>` | 有请求在写字时，每轮最多读别的请求 n 个提示 token。 | 关 |
+| `LLAMA_SERVER_LANES_PAUSE=<0,1,2>` | 带草稿模型时：批量步骤里是否省掉给草稿模型的数据（测试用）。 | 1 |
+| `LLAMA_DRAFT_SLOTS=<n>` | 只有前 n 个通道用草稿模型。 | 所有通道 |
+| `LLAMA_DRAFT_SWA_FULL=0` | 草稿模型只保留它的注意力窗口。 | 跟随 `--swa-full` |
+| `LLAMA_DFLASH_SWA_BOUND=1` | 超出草稿模型窗口的行不再喂给它。 | 关 |
+| `GGML_SCHED_COPIES=<n>` | 流水线并行的输入副本数（2–8）。 | 4，和 b13517 相同 |
+| `GGML_SCHED_INPUTS_FIRST=1` | 用户设置的图输入排在该步其他输入之前拷贝。和两个 CUDA 开关一起设。 | 关 |
+| `GGML_CUDA_TIMELINE=<文件>` | 记录每张卡什么时候在算、主机什么时候在等。 | 关 |
+| `GGML_CUDA_STAGED_TRACE=1` | 打印拷贝各步的主机耗时（调试用）。 | 关 |
 
-## 服务端改动
+## 调优：我们学到的
 
-原来：两批请求之间显卡是空着的，每次约损失 100–150 ms。
+- **草稿模型占的显存**取决于主模型的 `--swa-full`：设 `LLAMA_DRAFT_SWA_FULL=0` 和 `LLAMA_DRAFT_SLOTS=2` 后，从 7.8 GB 降到 2.5 GB。
+- **输入副本随上下文变大。** 400,000 token 上下文装不下 8 份（`GGML_SCHED_COPIES=8`）；这时服务会不带流水线并行继续启动，只在日志里写 `retrying without pipeline parallelism`。4 份可以装下 450,000。
+- **每张卡至少留约 1.5 GB 空闲。** 只剩 0.6–1.3 GB 时，聊天从 76 掉到 46 tok/s。
+- **KV 缓存用 q4_0** 没有提速，每张卡省约 1.6 GB，有一次测试里答案看起来略差（1,000 条里 953 对 967）。
 
-设了 `LLAMA_SERVER_LANES` 之后，最多 n 步（每步 `-ub` 个 token）同时在途。哪一步算完就先回复哪一步，它占的槽位马上接下一批请求。
-
-只有当**所有**正在运行的请求都是"只要 1 个 token"（`n_predict` 1）、温度 0、不流式、无语法约束、无惩罚项、不用推测解码时才启用（logit bias、LoRA、embeddings 也不行）。一旦有别的请求，就切回原来的路径。
-
-源码位置：`tools/server` 和 `src/llama-context`。`llama.h` 里新增了 `llama_output_lane_begin`、`_end`、`_logits`（每一步有自己的 logits 缓冲区）。
-
-## 原来为什么慢
+## 原理：原来为什么慢
 
 用时间线记录器测的。
 
 - 官方版双卡：每张卡在计算的时间约 64–68%，两张同时算 48%，两张都没算 16%。
-- 本分支三卡、加服务端改动之前：各卡在计算的时间为 82%、74%、69%。
+- 改了引擎之后三卡：82%、74%、69%（还没改服务端时）。
 
 拖住显卡的原因：
 
-1. 所有显卡由同一个主机线程派活。在 Windows 上，只要给某张卡排的任务前面有"等上一张卡"（跨卡的 `cudaStreamWaitEvent`），这个线程就被卡住。
+1. 所有显卡由同一个主机线程派活。在 Windows 上，只要给某张卡排的任务前面有"等上一张卡"，这个线程就被卡住。
 2. 往一张正在忙的卡同步写一个很小的图输入（2 KB），要等当前这一步算完：70 ms 的一步里等了约 63 ms。
-3. 打开图复用时，调度器会等更早一步的输入拷贝事件（关掉复用后三卡 1,565 → 1,782 段/分钟，当时切分比例还没调匀）。
+3. 复用的计算图沿用同一份输入副本，所以下一个大步要等上一步。
+4. 服务端在两批请求之间让显卡空着（每次约 100–150 ms）。
 
-引擎改动在 `ggml/src/ggml-cuda/ggml-cuda.cu` 和 `ggml/src/ggml-backend.cpp`。
+改法：卡间拷贝走主机内存；后面每张卡一个派活线程；只有小步复用计算图；服务端让几步同时在途，算完哪步就回复哪步。
+
+代码在 `ggml/`、`src/`、`common/speculative.cpp` 和 `tools/server/`。
 
 ## 不开开关也会变的地方
 
-开关全关时，本分支和 b13517 并不完全一样：
+什么都不设时，本分支和 b13517 并不完全一样：
 
-- `GGML_SCHED_MAX_COPIES` 固定为 8（原来是 4）。它在通用调度器里，所以只要流水线并行开着，对所有后端都生效；编译时自己设的值也会被覆盖。副本多了会多占内存，多占多少没有测。
-- 用户设置的图输入现在排在该分段的其他输入之前拷贝。默认开启，对所有后端生效。`GGML_SCHED_INPUTS_FIRST=0` 可关掉。
-- CUDA 后端在主机上多做一点事（写张量和等事件时取时间、拼文字），即使没有记录时间线也会做。开销没有测。
-- 服务端改动在没设 `LLAMA_SERVER_LANES` 时是关闭的。`llama.h` 里的三个新函数无论如何都在。
+- CUDA 后端即使没记录时间线，主机上也多做一点事（开销没有测）。
+- `llama.h` 里多了新函数。服务端的改动在不设对应变量时不起作用。
 
 以上每一项单独的影响都没有测过。
 
 ## 开关占用的内存
 
-`GGML_CUDA_FEEDER=1`：每张卡最多 256 MB 锁页主机内存用于图输入。`GGML_CUDA_STAGED_COPY=1`：每一对互相拷贝的卡有 16 个锁页缓冲区。`LLAMA_SERVER_LANES`：每条通道一个输出缓冲区（大小没有测）。
+`GGML_CUDA_FEEDER=1`：每张卡最多 256 MB 锁页主机内存。`GGML_CUDA_STAGED_COPY=1`：每一对互相拷贝的卡有 16 个锁页缓冲区。`LLAMA_SERVER_LANES`：每个在途步骤一个输出缓冲区。
+
+## 限制
+
+- 只有一台电脑、一个模型（Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0）。
+- 只测了 Windows + CUDA。Linux 和 AMD（HIP）没测，包括能否编译。3 张以上显卡没测。
+- 两张卡提升很小（约 7%）。
+- 提升在读提示上。写字是持平，不是更快。
+- 64 个通道、450,000 上下文、2 + 62 的分法是作者的启动脚本，不是默认值。AI_SETUP.md 的例子用 16 个通道、32K。
+- 混合使用时，如果某一步批量在 KV 缓存里找不到空位，**所有请求都会被中止**。450,000 下没遇到过；还没修。
+- 做出来当天发现过一个崩溃并已修复（不带草稿模型的通道写字；草稿模型在显卡上的缓冲区与暂停的层输入）。各种设置组合的系统测试还没做。
+- `--swa-full` 和 `-ctxcp 0` 是给批量任务用的；聊天可能需要检查点。
+- 全部代码由 AI 编写，未经 llama.cpp 维护者审阅。
+- 另外没测：其他模型、视觉、`test-backend-ops`、`llama-bench`、`llama-perplexity`、长对话。
 
 ## 工具
 
 在 `tools/` 里。先把 `<...>` 占位符填好。
 
-- `build-server.cmd`：在 Windows 上编译 `llama-server`。`build-cuda.cmd`：只编译引擎的 DLL。
-- `run-example.ps1`：启动和停止服务。启动官方版时，除非加 `-Par`，否则流水线并行是关的（用了一条 `-ot` 规则）。
-- `judge.py`：做判断任务用的客户端，按 Muse 的对话模板写的。
-- `timeline.py`、`hosttrace.py`、`eventwait.py`：分析 `GGML_CUDA_TIMELINE` 写出的文件。
-- `trace.sh`、`bench.sh`：跑一次测试。
-
-## 没有测过
-
-- Linux。
-- AMD（HIP）和 MUSA，包括改过的文件在那里能否编译。
-- 3 张以上显卡。
-- 聊天速度、长对话。
-
-## 单个请求的读、写速度
-
-2026-12-26 在同一台电脑、同一个模型上测，64 个通道，没有草稿模型。"读"：单独一条约 30,900 token 的提示。"写"：300 个 token，单独一个请求，以及 8 个请求同时写（合计）。
-
-| 配置 | 读 | 写，单个请求 | 写，8 个同时 |
-|---|---|---|---|
-| 官方 b13517，2 张卡 | 4,842 tok/s | 42 tok/s | 270 tok/s |
-| 官方 b13517，3 张卡 | 3,943 tok/s | 35 tok/s | 228 tok/s |
-| 本分支，3 张卡，开关全开 | 6,658 tok/s | 24 tok/s | 155 tok/s |
-
-同样三张卡上，写字比官方版慢约 30%。可能的原因（没有逐项测）：`LLAMA_GRAPH_REUSE_DISABLE=1` 让每个 token 都重建一次计算图；有喂活线程的卡不用 CUDA graphs。开关适合读得多、写得少的活。
-- 单条很长的提示。
-- 其他模型、视觉、推测解码。
-- `test-backend-ops`、`llama-bench`、`llama-perplexity`。
-- 其他电脑：以上全部只在一台电脑上测过。
+- `ab_test.py`：用编造的请求快速测速。
+- `genspeed.py`：测读和写的速度。`mixtest.py`：批量任务运行时发聊天请求。
+- `judge.py`：批量任务用的客户端（按 Muse 的对话模板写的）。
+- `run-example.ps1`：作者的启动脚本；`-Draft` 加载草稿模型。
+- `bench.sh`、`trace.sh`：跑一次测试。`timeline.py`、`hosttrace.py`、`eventwait.py`：分析 `GGML_CUDA_TIMELINE` 写出的文件。
+- `build-server.cmd`、`build-cuda.cmd`、`nvml-shim.h`：作者自己给 RTX 50 系显卡用的编译方法。
 
 ## 许可
 
@@ -165,12 +226,12 @@ MIT，和 llama.cpp 相同。上游版权保留。
 
 ## 致谢 / Credits
 
-Lei Zeng (GitHub zletpm) — project lead. He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.
-雷的工作电脑维护CC — an AI assistant (Claude Code, Anthropic) working on Lei's PC: tracing, code and measurements, directed by Lei.
-All code in this branch was written by AI under Lei's direction and has not been reviewed by the llama.cpp maintainers.
+zletpm — project lead. He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.
+雷的工作电脑维护CC — an AI assistant working on zletpm's PC: Claude Code (Anthropic), running the models Claude Opus 5.6 (the first part of the work) and Claude Fable 5.2 (the rest). Tracing, code and measurements, directed by zletpm. A second Claude Code agent on Claude Sonnet wrote the first drafts of these documents.
+All code in this branch was written by AI under zletpm's direction and has not been reviewed by the llama.cpp maintainers.
 
 中文译文：
 
-Lei Zeng（GitHub zletpm）——项目负责人。他发现每张卡只有约 65% 的时间在忙；从算力推断（5080 + 5070 Ti 约等于一张台式机 5090）这是软件造成的损失；决定修改引擎源码；在第一次三卡测试反而变慢之后坚持再试三卡；在服务端改动被判断为不值得做之后仍推动去做；定下验收测试；硬件由他搭建和运行。
-雷的工作电脑维护CC——在 Lei 电脑上工作的 AI 助手（Claude Code，Anthropic）：在 Lei 指导下做跟踪分析、写代码、做测量。
-本分支的全部代码由 AI 在 Lei 指导下编写，未经 llama.cpp 维护者审查。
+zletpm——项目负责人。他发现每张卡只有约 65% 的时间在忙；从算力推断（5080 + 5070 Ti 约等于一张台式机 5090）这是软件造成的损失；决定修改引擎源码；在第一次三卡测试反而变慢之后坚持再试三卡；在服务端改动被判断为不值得做之后仍推动去做；定下验收测试；硬件由他搭建和运行。
+雷的工作电脑维护CC — 在 zletpm 的电脑上工作的 AI 助手：Claude Code（Anthropic），使用的模型是 Claude Opus 5.6（前一部分工作）和 Claude Fable 5.2（其余部分）。在 zletpm 的指导下做追踪、写代码、做测量。这些文档的初稿由另一个使用 Claude Sonnet 的 Claude Code 助手撰写。
+本分支的全部代码由 AI 在 zletpm 的指导下编写，未经 llama.cpp 维护者审查。

@@ -2,6 +2,12 @@
 
 Branch `triple-gpu`, on top of llama.cpp build b13517 (commit 075e6c75d). 中文版: [TRIPLE_GPU.zh.md](TRIPLE_GPU.zh.md)
 
+One `llama-server` that:
+
+1. reads prompts with all cards at the same time,
+2. writes text as fast as the official build on the same cards,
+3. can keep a draft model for chat on a few slots while the other slots run one-token batch jobs on the pipeline, both at the same time.
+
 ## Do I have this problem?
 
 llama.cpp can already spread one model over several cards (layer split). On the PC measured here the cards then mostly worked one after the other. Signs:
@@ -13,151 +19,206 @@ To watch the cards, run this while a job is going:
 
     nvidia-smi --query-gpu=index,utilization.gpu,power.draw --format=csv -l 1
 
-Low utilisation can have other causes too, for example part of the model running on the CPU. We measured many requests at once; one single long prompt was not measured.
+Low utilisation can have other causes too, for example part of the model running on the CPU.
 
-## What you get
+## The test PC
 
-| Setup | Passages per minute | New prompt tokens per second |
-|---|---|---|
-| Official b13517, 5070 Ti + 5080, pipeline parallelism off | 1,418 /min | 5,657 tok/s |
-| Official b13517, 5070 Ti + 5080, pipeline parallelism on | 1,391 /min | 5,558 tok/s |
-| Official b13517, three cards, pipeline on | 1,132 /min | 4,523 tok/s |
-| Official b13517, three cards, pipeline off | 1,142 /min | 4,561 tok/s |
-| This fork, two cards, engine change | 1,426–1,468 /min | not recorded here |
-| This fork, two cards, engine + server change | 1,510 /min | 5,834 tok/s |
-| This fork, three cards, engine change only | 1,901 /min | 7,593 tok/s |
-| This fork, three cards, engine + server change (`LLAMA_SERVER_LANES=4`) | 2,297–2,307 /min | about 8,900 tok/s |
+One PC, all numbers from 2026-12-26.
 
-- With the official build, a third card made it slower.
-- With all changes: 2.0 times the official build on the same three cards, and 1.6 times the best official setting (two cards).
-- On two cards only, this fork is about as fast as the official build.
-- `LLAMA_SERVER_LANES=8` gave the same speed as 4.
-
-- 20,000 passages in a row on three cards with the server change (the same 1,000 passages 20 times, so 220 new tokens per passage): 489 s, no error, no answer missing; each of the 20 rounds agreed with the reference run in 962–977 of 1,000. Card temperatures stayed at 70 °C (external cards) and 87 °C (laptop 5090).
-
-### Are the answers the same?
-
-- 966–975 of 1,000 answers were equal to a reference run of the official build. Two runs of the official build agree in 968–970 of 1,000, so this is within rerun noise.
-- With the server change: 969–970 of 1,000. The probabilities differ from the old path as much as two runs of the same engine differ (median difference 0.001).
-- During a judging run with the server change, two normal chat requests were answered correctly. That run reached 2,056 /min.
-
-### Long run
-
-10,000 passages in a row (engine change, three cards): 248 s, no error. This run repeated the same 1,000 passages 10 times, so more of each prompt was already cached (177 new tokens per passage instead of 240). That is why its rate (2,424 /min) is higher. Do not compare it with the table.
-
-## How it was measured
-
-All on one PC, 2026-12-26, same task and same client.
-
+- Windows 11, CUDA 13.3, llama.cpp b13517.
 - Laptop with an RTX 5090 Laptop GPU (24 GB, 175 W), plus an RTX 5070 Ti (16 GB) and an RTX 5080 (16 GB) as external cards on Thunderbolt 5 docks.
-- Windows 11, CUDA 13.3.1.
-- Model Muse Glimmer 1.5 30B (NVFP4 GGUF), KV q8_0, context 262,144 tokens shared (`--kv-unified`), 64 slots, `-ub 512 -b 16384`, `-ctxcp 0 --swa-full`, no drafter, no vision. Split `-ts 15,17,21` on three cards, `-ts 25,28` on two.
-- Task: 1,000 judging prompts of about 500 tokens each. About 240 tokens per prompt are new, because prompts of one question share their start. One output token each, `n_probs` 20, temperature 0.
-- Files used: for the engine-only rows, `ggml-base.dll` and `ggml-cuda.dll` built from the branch, the rest from the official b13517 build. For the server row, `llama-server.exe` and its libraries (`llama-server-impl.dll`, `llama.dll`, `llama-common.dll`, `mtmd.dll`, `ggml*.dll`) built from the branch, without web UI.
+- Model Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0.
+
+## Batch jobs
+
+1,000 judging requests of about 500 tokens, one output token each, 64 slots, 262,144 tokens of context shared.
+
+| Setup | Requests per minute | New prompt tokens per second |
+|---|---|---|
+| Official, 2 cards | 1,418 | 5,657 |
+| Official, 3 cards | 1,132–1,142 | 4,523–4,561 |
+| Fork, 3 cards, engine change only | 1,901 | 7,593 |
+| Fork, 3 cards, engine + server change | 2,297–2,321 | about 8,900 |
+| Fork, 2 cards, engine + server change | 1,510 | 5,834 |
+
+- With the official build a third card makes it slower.
+- The fork on three cards: about 2.0 times the official build on the same cards, about 1.6 times the best official setting (two cards).
+- Two cards gain little (about 7%).
+- 20,000 requests in a row: 489 s, no error.
+
+## One long prompt
+
+A single prompt of about 30,900 tokens.
+
+| Setup | Tokens per second |
+|---|---|
+| Official, 2 cards | 4,842 |
+| Official, 3 cards | 3,943 |
+| Fork, 3 cards | 7,382 |
+
+## Writing text, no draft model
+
+| Setup | One request | 8 at once, total |
+|---|---|---|
+| Official, 2 cards | 42 tok/s | 270 tok/s |
+| Official, 3 cards | 35 tok/s | 228 tok/s |
+| Fork, 3 cards | 36 tok/s | 231 tok/s |
+
+Fork, more writers (total, prompt reading included): 16 → 318 tok/s, 32 → 477 tok/s, 62 → 514 tok/s.
+
+Writing is equal to the official build on the same cards, not faster. Two cards write faster than three. An earlier version of this fork wrote slower (24 tok/s for one request); this was fixed by reusing the graph for small steps and sending small steps the usual way.
+
+## With a draft model (DFlash)
+
+The draft model of this model, on the 5090, 4 draft tokens. The official build with the draft model was not measured.
+
+| Case | Speed |
+|---|---|
+| One writer | 85–103 tok/s (acceptance 57–81%) |
+| 4 chat clients, 2 draft slots (two write at a time, the others wait) | 76 tok/s each |
+| Reading a 30,900-token prompt | 5,100–5,900 tok/s |
+
+Reading is slower than without the draft model, because the draft model has to read too.
+
+With `LLAMA_DRAFT_SLOTS=2`, at most 2 writing requests run at the same time; further ones wait.
+
+## Chat and batch job together
+
+The authors' final setup: 450,000 tokens of context shared, `-ts 16,19,18`, 2 draft slots + 62 batch slots, 4 input copies. Card memory used: 16.3 / 14.5 / 14.7 GB.
+
+| Case | Chat | Batch requests per minute |
+|---|---|---|
+| Batch job alone | – | 2,100–2,180 |
+| Chat alone | 75 tok/s | – |
+| Both, default | 31–32 tok/s each (4 chat clients, two at a time) | about 1,000 |
+| Both, `LLAMA_SERVER_LANES_PER_ROUND=2` | 20 tok/s | 1,306 |
+| Both, `LLAMA_SERVER_LANES_PER_ROUND=3` | 17 tok/s | 1,586 |
+
+Before this work, a chat next to a batch job got about 1 tok/s.
+
+## Are the answers the same?
+
+In every setting, 962–977 of 1,000 batch answers were equal to a reference run. Reruns of the official build agree in 967–970 of 1,000. So the differences are within rerun noise.
 
 ## How to try it
 
 1. Get the branch: `git clone -b triple-gpu https://github.com/zletpm/llama_triple_gpu`.
-2. Build it. The build we used is in `tools/build-server.cmd` (Windows, Ninja, Visual Studio, CUDA). It builds for RTX 50 cards only (`CMAKE_CUDA_ARCHITECTURES=120a-real`) and without web UI. Fill in the `<...>` placeholders, then run `build-server.cmd configure`. Other card generations and other ways of building were not tested.
-3. Set the three variables (PowerShell):
+2. Build it: see [AI_SETUP.md](AI_SETUP.md), step 3 (the normal llama.cpp CUDA build).
+3. Start the server with layer split, all layers on the cards, and no `-ot` rule, with one of the two sets below.
+4. Check the log: it must say `pipeline parallelism enabled` and must **not** say `retrying without pipeline parallelism`.
 
-       $env:GGML_CUDA_STAGED_COPY = '1'
-       $env:GGML_CUDA_FEEDER = '1'
-       $env:LLAMA_GRAPH_REUSE_DISABLE = '1'
+### Set 1: batch jobs only
 
-4. Start `llama-server` with layer split, all layers on the GPUs, and no `-ot` rule:
+    $env:CUDA_DEVICE_ORDER = 'PCI_BUS_ID'
+    $env:GGML_CUDA_STAGED_COPY = '1'
+    $env:GGML_CUDA_FEEDER = '1'
+    $env:GGML_SCHED_INPUTS_FIRST = '1'
+    $env:LLAMA_GRAPH_REUSE_MAX_TOKENS = '64'
+    $env:LLAMA_SERVER_LANES = '4'
+    llama-server -m <MODEL.gguf> -ngl 99 -sm layer -ts <one number per card> -np 64 --kv-unified -c 262144 -ub 512 -b 16384
 
-       llama-server -m <MODEL.gguf> -ngl 99 -sm layer -ts <one number per card> -np 64 --kv-unified -c 262144 -ub 512 -b 16384
+The batch numbers above were measured with `-ts 15,17,21` (three cards), `-ts 25,28` (two cards), `-ctk q8_0 -ctv q8_0 -ctxcp 0 --swa-full`.
 
-5. Check the log for `pipeline parallelism enabled`. Without this line the cards do not run as a pipeline.
-6. Optional, only for batch jobs that need one token per request (judging, classification): `$env:LLAMA_SERVER_LANES = '4'` before starting the server.
+### Set 2: chat with a draft model + batch jobs
 
-`tools/run-example.ps1` does steps 3 and 4 with the measured settings.
+    # the batch set above, plus:
+    $env:LLAMA_SERVER_LANES_MIXED = '1'
+    $env:LLAMA_SERVER_MIX_BATCH = '1024'
+    $env:LLAMA_DRAFT_SLOTS = '2'
+    $env:LLAMA_DRAFT_SWA_FULL = '0'
+    $env:LLAMA_DFLASH_SWA_BOUND = '1'
+    llama-server -m <MODEL.gguf> -md <DRAFT.gguf> --spec-type draft-dflash2 -ngld 99 -devd CUDA0 --spec-draft-n-max 4 `
+        -ngl 99 -sm layer -dev CUDA0,CUDA1,CUDA2 -ts 16,19,18 --fit off -fa on -ctk q8_0 -ctv q8_0 `
+        -c 450000 -np 64 --kv-unified -ub 512 -b 16384 --cache-ram 0 -ctxcp 0 --swa-full
+
+The numbers 64, 450000, 2 and `16,19,18` fit the authors' cards. They are not defaults; llama.cpp's own defaults apply to everything you do not set.
+
+### What batch clients must send
+
+One-token requests: `n_predict` 1, `temperature` 0, no streaming, no grammar, no penalties. With draft slots, name a slot outside them (`id_slot` 2 or higher here; `judge.py --first-slot 2`). Requests without `id_slot` are sorted by the server: one-token requests to the other slots, everything else to the draft slots.
 
 ## The switches
 
-| Environment variable | What it does |
-|---|---|
-| `GGML_CUDA_STAGED_COPY=1` | Copies from card to card go through pinned host memory. |
-| `GGML_CUDA_FEEDER=1` | One feeding thread for each card after the first. Graph inputs (up to 24 MB each) are written through a queue, on every CUDA card. CUDA graphs are not used on cards that have a feeding thread. The threads are only created when `GGML_CUDA_STAGED_COPY=1` is also set. |
-| `LLAMA_GRAPH_REUSE_DISABLE=1` | A switch that llama.cpp already has. |
-| `LLAMA_SERVER_LANES=<n>` | Server change, n = 2 to 8, off by default. See below. |
-| `GGML_CUDA_TIMELINE=<file>` | Records when each card computes and when the host waits. |
-| `GGML_CUDA_STAGED_TRACE=1` | Prints host times of the staged-copy steps every 32 copies (debugging). |
-| `GGML_SCHED_INPUTS_FIRST=0` | Goes back to the old order of input copies. |
+| Environment variable | What it does | If not set |
+|---|---|---|
+| `GGML_CUDA_STAGED_COPY=1` | Copies from card to card go through pinned host memory. | off |
+| `GGML_CUDA_FEEDER=1` | A feeding thread for each card after the first; graph inputs are written through a queue. Threads are only created with `GGML_CUDA_STAGED_COPY=1`. | off |
+| `GGML_CUDA_FEEDER_MIN_BYTES=<n>` | Steps whose input from the previous card is smaller than this take the usual path (this keeps writing fast). 0 = never. | 1 MiB |
+| `LLAMA_GRAPH_REUSE_MAX_TOKENS=64` | Reuse the previous graph only for steps up to 64 tokens. Use this instead of `LLAMA_GRAPH_REUSE_DISABLE=1`. | always reuse |
+| `LLAMA_SERVER_LANES=<n>` | 2 to 8: one-token requests run as a pipeline. | off |
+| `LLAMA_SERVER_LANES_MIXED=1` | Batch requests stay on the pipeline while other requests run. Needs `LLAMA_SERVER_LANES`. | off |
+| `LLAMA_SERVER_LANES_PER_ROUND=<n>` | Batch steps per round of the other requests (1–8). More = faster batch, slower chat. | 1 |
+| `LLAMA_SERVER_MIX_BATCH=<n>` | While a request writes, read at most n prompt tokens of other requests per round. | off |
+| `LLAMA_SERVER_LANES_PAUSE=<0,1,2>` | With a draft model: whether the data for it is left out of batch steps (testing). | 1 |
+| `LLAMA_DRAFT_SLOTS=<n>` | Only the first n slots use the draft model. | all slots |
+| `LLAMA_DRAFT_SWA_FULL=0` | The draft model keeps only its attention window. | follows `--swa-full` |
+| `LLAMA_DFLASH_SWA_BOUND=1` | Rows the draft model's window cannot reach are not fed to it. | off |
+| `GGML_SCHED_COPIES=<n>` | Input copies for pipeline parallelism (2–8). | 4, as b13517 |
+| `GGML_SCHED_INPUTS_FIRST=1` | Graph inputs set by the user are copied before the other inputs of a step. Set it together with the two CUDA switches. | off |
+| `GGML_CUDA_TIMELINE=<file>` | Records when each card computes and when the host waits. | off |
+| `GGML_CUDA_STAGED_TRACE=1` | Prints host times of the copy steps (debugging). | off |
 
-## The server change
+## Tuning: what we learned
 
-Before: between two batches the cards stood idle and about 100–150 ms were lost.
+- **Draft model memory** depended on the target model's `--swa-full`: 7.8 GB fell to 2.5 GB with `LLAMA_DRAFT_SWA_FULL=0` and `LLAMA_DRAFT_SLOTS=2`.
+- **Input copies grow with context.** 8 copies (`GGML_SCHED_COPIES=8`) did not fit a 400,000-token context; the server then carries on without pipeline parallelism and only logs `retrying without pipeline parallelism`. 4 copies fit 450,000.
+- **Leave at least about 1.5 GB free on each card.** With 0.6–1.3 GB free, chat fell from 76 to 46 tok/s.
+- **KV cache q4_0** gave no speed, saved about 1.6 GB per card, and answers looked slightly worse in one run (953 against 967 of 1,000).
 
-With `LLAMA_SERVER_LANES`, up to n steps (of `-ub` tokens each) are in flight at once. Each step is answered as soon as it is done, and its slots take the next requests.
-
-It is used only when **every** running request is a one-token request (`n_predict` 1) at temperature 0, with no streaming, no grammar, no penalties and no speculative decoding (logit bias, LoRA and embeddings also rule it out). Any other request switches back to the normal path.
-
-In the source: `tools/server` and `src/llama-context`. It adds `llama_output_lane_begin`, `_end` and `_logits` to `llama.h` (a separate logits buffer per step).
-
-## Why it was slow
+## How it works, and why it was slow
 
 Recorded with the timeline recorder.
 
 - Official build, two cards: each card was computing about 64–68% of the time, both at once 48%, neither 16%.
-- This fork, three cards, before the server change: the cards were computing 82%, 74% and 69% of the time.
+- With the engine change, three cards: 82%, 74% and 69% (before the server change).
 
 What held the cards back:
 
-1. One host thread feeds all cards. On Windows, anything queued for a card behind "wait for the previous card" (`cudaStreamWaitEvent` across devices) held that thread.
+1. One host thread feeds all cards. On Windows, anything queued for a card behind "wait for the previous card" held that thread.
 2. A synchronous write of a small graph input (2 KB) to a busy card waited until the running step had finished: about 63 ms of a 70 ms step.
-3. With graph reuse on, the scheduler waited for the input-copy event of an earlier step (three cards: 1,565 → 1,782 /min with reuse off, measured before the split was balanced).
+3. A reused graph keeps its input copy, so the next large step waited for the previous one.
+4. In the server, the cards stood idle between two batches (about 100–150 ms each time).
 
-The engine change is in `ggml/src/ggml-cuda/ggml-cuda.cu` and `ggml/src/ggml-backend.cpp`.
+The fixes: copies between cards through host memory, one feeding thread per later card, graph reuse only for small steps, and a server that keeps several steps in flight and answers each as soon as it is done.
+
+The code is in `ggml/`, `src/`, `common/speculative.cpp` and `tools/server/`.
 
 ## What changes even without the switches
 
-This branch is not identical to b13517 when all switches are off:
+This branch is not identical to b13517 when nothing is set:
 
-- `GGML_SCHED_MAX_COPIES` is fixed at 8 (was 4). This is in the common scheduler, so it applies to all backends when pipeline parallelism is on, and a compile-time value you set is overridden. More copies need more memory; how much was not measured.
-- Graph inputs set by the user are now copied before the other inputs of a split. This is on by default, for all backends. `GGML_SCHED_INPUTS_FIRST=0` turns it off.
-- The CUDA backend does a little extra host work (timing calls and text formatting on tensor writes and event waits), even when no timeline is recorded. Its cost was not measured.
-- The server change is off unless `LLAMA_SERVER_LANES` is set. The three new functions in `llama.h` exist either way.
+- The CUDA backend does a little extra host work even when no timeline is recorded (cost not measured).
+- `llama.h` has new functions. The server changes do nothing unless their variables are set.
 
 The effect of each of these alone was not measured.
 
 ## Memory used by the switches
 
-With `GGML_CUDA_FEEDER=1`: up to 256 MB of pinned host memory per card for graph inputs. With `GGML_CUDA_STAGED_COPY=1`: 16 pinned buffers per pair of cards that copy to each other. With `LLAMA_SERVER_LANES`: one output buffer per lane (size not measured).
+With `GGML_CUDA_FEEDER=1`: up to 256 MB of pinned host memory per card. With `GGML_CUDA_STAGED_COPY=1`: 16 pinned buffers per pair of cards that copy to each other. With `LLAMA_SERVER_LANES`: one output buffer per step in flight.
+
+## Limits
+
+- One PC, one model (Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0).
+- Windows + CUDA only. Linux and AMD (HIP) were not tested, including whether they still build. More than 3 cards was not tested.
+- Two cards gain little (about 7%).
+- The gains are for reading prompts. Writing is equal, not faster.
+- 64 slots, 450,000 context and the 2 + 62 split are the authors' start script, not defaults. The example in AI_SETUP.md uses 16 slots and 32K.
+- In mixed use, a batch step that finds no room in the KV cache **aborts all requests**. Not seen at 450,000; not fixed.
+- A crash was found and fixed the same day it was built (slots without the draft model writing text; paused layer inputs with the draft model's device buffer). A systematic test of all combinations of settings is still to do.
+- `--swa-full` and `-ctxcp 0` are for batch jobs; chat use may want checkpoints.
+- All code was written by AI and has not been reviewed by the llama.cpp maintainers.
+- Also not tested: other models, vision, `test-backend-ops`, `llama-bench`, `llama-perplexity`, long chats.
 
 ## Tools
 
 In `tools/`. Fill in the `<...>` placeholders first.
 
-- `build-server.cmd`: builds `llama-server` on Windows. `build-cuda.cmd`: builds only the engine DLLs.
-- `run-example.ps1`: starts and stops the server. It starts the official build with pipeline parallelism off (an `-ot` rule) unless `-Par` is given.
-- `judge.py`: the client used for the judging task. It is written for the Muse chat template.
-- `timeline.py`, `hosttrace.py`, `eventwait.py`: read the file written by `GGML_CUDA_TIMELINE`.
-- `trace.sh`, `bench.sh`: run one test.
-
-## Not tested
-
-- Linux.
-- AMD (HIP) and MUSA, including whether the changed file still builds there.
-- More than 3 GPUs.
-- Chat speed and long conversations.
-
-## Reading and writing speed of single requests
-
-Measured 2026-12-26 on the same PC and model, 64 slots, no draft model. "Read": one prompt of about 30,900 tokens alone. "Write": 300 tokens, one request alone, and 8 requests at once (total).
-
-| Setup | Read | Write, one request | Write, 8 at once |
-|---|---|---|---|
-| Official b13517, 2 cards | 4,842 tok/s | 42 tok/s | 270 tok/s |
-| Official b13517, 3 cards | 3,943 tok/s | 35 tok/s | 228 tok/s |
-| This fork, 3 cards, all switches on | 6,658 tok/s | 24 tok/s | 155 tok/s |
-
-Writing is about 30% slower than the official build on the same three cards. The likely causes, not measured one by one: `LLAMA_GRAPH_REUSE_DISABLE=1` builds the graph again for every token, and CUDA graphs are off on the cards with a feeding thread. Use the switches for work that reads much and writes little.
-- One single long prompt.
-- Other models, vision, speculative decoding.
-- `test-backend-ops`, `llama-bench`, `llama-perplexity`.
-- Other PCs: everything above was measured on one PC.
+- `ab_test.py`: quick speed check with made-up requests.
+- `genspeed.py`: reading and writing speed. `mixtest.py`: chat requests while a batch job runs.
+- `judge.py`: the client used for the batch job (written for the Muse chat template).
+- `run-example.ps1`: the authors' start script; `-Draft` adds the draft model.
+- `bench.sh`, `trace.sh`: run one test. `timeline.py`, `hosttrace.py`, `eventwait.py`: read the file written by `GGML_CUDA_TIMELINE`.
+- `build-server.cmd`, `build-cuda.cmd`, `nvml-shim.h`: the authors' own build for RTX 50 cards.
 
 ## Licence
 
@@ -165,6 +226,6 @@ MIT, the same as llama.cpp. The upstream copyright stays.
 
 ## Credits
 
-Lei Zeng (GitHub zletpm) — project lead. He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.
-雷的工作电脑维护CC — an AI assistant (Claude Code, Anthropic) working on Lei's PC: tracing, code and measurements, directed by Lei.
-All code in this branch was written by AI under Lei's direction and has not been reviewed by the llama.cpp maintainers.
+zletpm — project lead. He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.
+雷的工作电脑维护CC — an AI assistant working on zletpm's PC: Claude Code (Anthropic), running the models Claude Opus 5.6 (the first part of the work) and Claude Fable 5.2 (the rest). Tracing, code and measurements, directed by zletpm. A second Claude Code agent on Claude Sonnet wrote the first drafts of these documents.
+All code in this branch was written by AI under zletpm's direction and has not been reviewed by the llama.cpp maintainers.

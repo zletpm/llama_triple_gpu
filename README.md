@@ -1,7 +1,7 @@
 # llama.cpp triple-GPU fork / 三显卡分支
 
-**Reads prompts about 2× faster than official llama.cpp on three NVIDIA cards (Windows, CUDA).** Based on [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517.
-**三张 NVIDIA 显卡上读提示比官方 llama.cpp 快约 2 倍（Windows，CUDA）。** 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517。
+**Three NVIDIA cards reading prompts at the same time: batch jobs run about 2× faster than with official llama.cpp on the same cards, and text is written as fast as before (Windows, CUDA).** Based on [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517.
+**三张 NVIDIA 显卡同时读提示：批量任务约为官方 llama.cpp 在同样显卡上的 2 倍速，写字速度和原来一样（Windows，CUDA）。** 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517。
 
 ## One-click setup: copy this to your AI assistant / 一键部署：复制到你的 AI 助手
 
@@ -19,70 +19,98 @@ https://github.com/zletpm/llama_triple_gpu/blob/triple-gpu/docs/triple-gpu/AI_SE
 
 ## English
 
-**Do you have this problem?** You have 2 or 3 NVIDIA cards, but each card stays well below 100% busy while llama.cpp reads prompts, or adding a card makes it slower. On Windows the cards mostly take turns. This fork makes them work at the same time.
+**Do you have this problem?** You have 2 or 3 NVIDIA cards, but each card stays well below 100% busy while llama.cpp reads prompts, or adding a card makes it slower. On Windows the cards mostly take turns.
 
-Measured on one Windows 11 PC (RTX 5090 Laptop + RTX 5070 Ti + RTX 5080), batch job with 64 short requests at once:
+**What you get.** One `llama-server` that reads prompts with all cards at once, writes text as fast as the official build, and can chat with a draft model while a batch job runs next to it.
+
+Measured on one Windows 11 PC (RTX 5090 Laptop + RTX 5070 Ti + RTX 5080) with the model Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0. Batch job with 64 short one-token requests at once:
 
 | Setup | Requests per minute |
 |---|---|
 | Official llama.cpp, 2 cards (its best setting here) | about 1,400 |
 | Official llama.cpp, 3 cards (the third card makes it slower) | about 1,100 |
 | **This fork, 3 cards** | **about 2,300** |
-| This fork, 3 cards, engine change only | about 1,900 |
-| This fork, 2 cards | about 1,500 |
+| This fork, 2 cards (a small gain) | about 1,500 |
 
-That is about 2× the official build on the same three cards and about 1.6× its best setting. Answers stayed the same within normal run-to-run noise. 20,000 requests in a row ran without an error.
+- **One long prompt:** about 7,400 tokens per second (official: about 3,900 on three cards, 4,800 on two).
+- **Writing, one request:** about 36 tokens per second (official: 35 on three cards, 42 on two). Equal, not faster.
+- **Chat plus batch job:** chat alone about 75 tokens per second with the draft model; with a batch job running, about 30 per chat (two at a time) and about 1,000 batch requests per minute. Before this was built, such a chat got about 1 token per second.
+- Answers stayed within normal run-to-run noise. 20,000 requests in a row ran without an error.
 
-**Try it** (build this branch first, see the details page). Set these variables, then start `llama-server` with `-sm layer -ngl 99` and no `-ot` rule:
+**Try it** (build this branch first). For batch jobs, set these, then start `llama-server` with `-sm layer -ngl 99` and no `-ot` rule:
 
-    GGML_CUDA_STAGED_COPY=1       # copy between cards through main memory
-    GGML_CUDA_FEEDER=1            # one helper thread for each card after the first
-    LLAMA_GRAPH_REUSE_DISABLE=1   # needed for the two above to pay off
-    LLAMA_SERVER_LANES=4          # optional: for batch jobs that need one token per request
+    GGML_CUDA_STAGED_COPY=1            # copy between cards through main memory
+    GGML_CUDA_FEEDER=1                 # one helper thread for each card after the first
+    GGML_SCHED_INPUTS_FIRST=1
+    LLAMA_GRAPH_REUSE_MAX_TOKENS=64    # reuse graphs for writing only
+    LLAMA_SERVER_LANES=4               # for requests that need one token each
 
-The log must say `pipeline parallelism enabled`. Everything is off unless you set the variables.
+The log must say `pipeline parallelism enabled`, and must **not** say `retrying without pipeline parallelism`. The settings for chat with a draft model are on the details page.
 
-**Limits.** Tested on one PC, one model, Windows + CUDA only. The gain is in reading prompts: one long prompt alone is read at about 6,700 tokens per second (official: about 3,900 on three cards, 4,800 on two). **Writing text is slower with the switches on**: about 24 tokens per second for one request (official: 35 on three cards, 42 on two). So use it for jobs that read much and write little. Not tested: Linux, AMD. Exact numbers, how it works and what was not tested: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-gpu/TRIPLE_GPU.md).
+**Limits.**
+- Tested on one PC and one model (Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0). Windows + CUDA only; Linux and AMD were not tested.
+- The gain is in reading prompts. Writing is equal, not faster. Two cards gain little (about 7%).
+- 64 slots, 450,000 tokens of context and 2 chat + 62 batch slots are the authors' start script, not defaults.
+- Chat and batch together: if a batch step finds no room in the context memory, **all requests are aborted**. Not seen at 450,000, not fixed.
+- A crash was found and fixed on the day it was built. A systematic test of all setting combinations is still to do.
+- `--swa-full -ctxcp 0` suit batch jobs; for chat you may want checkpoints.
+- All code was written by AI and has not been reviewed by the llama.cpp maintainers.
+
+Exact numbers, how it works and tuning: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-gpu/TRIPLE_GPU.md).
 
 **If it works for you:** please star the repository and open an issue with your card models and your before/after numbers. Results from other PCs are what this project needs most — so far it was measured on one.
 
 ## 中文
 
-**你有没有这个问题？** 你有 2 到 3 张 NVIDIA 显卡，但 llama.cpp 读提示时每张卡的占用都远低于 100%，或者多加一张卡反而更慢。在 Windows 上，几张卡大部分时间是轮流干活。这个分支让它们同时干活。
+**你有没有这个问题？** 你有 2 到 3 张 NVIDIA 显卡，但 llama.cpp 读提示时每张卡的占用都远低于 100%，或者多加一张卡反而更慢。在 Windows 上，几张卡大部分时间是轮流干活。
 
-在一台 Windows 11 电脑上实测（RTX 5090 笔记本卡 + RTX 5070 Ti + RTX 5080），批量任务，同时 64 个短请求：
+**能得到什么。** 一个 `llama-server`：读提示时所有卡同时干活；写字和官方版一样快；还能在跑批量任务的同时，用草稿模型陪你聊天。
+
+在一台 Windows 11 电脑上实测（RTX 5090 笔记本卡 + RTX 5070 Ti + RTX 5080），模型是 Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0。批量任务，同时 64 个只要 1 个 token 的短请求：
 
 | 配置 | 每分钟请求数 |
 |---|---|
 | 官方 llama.cpp，2 张卡（官方版在这台电脑上的最好设置） | 约 1,400 |
 | 官方 llama.cpp，3 张卡（加第三张卡反而更慢） | 约 1,100 |
 | **本分支，3 张卡** | **约 2,300** |
-| 本分支，3 张卡，只改引擎 | 约 1,900 |
-| 本分支，2 张卡 | 约 1,500 |
+| 本分支，2 张卡（提升很小） | 约 1,500 |
 
-也就是同样三张卡上约为官方版的 2 倍，约为官方最好设置的 1.6 倍。答案没有变化（在正常的重跑波动之内）。连续 20,000 个请求没有报错。
+- **单条长提示：** 读入约 7,400 token/秒（官方三卡约 3,900，两卡约 4,800）。
+- **写字，单个请求：** 约 36 token/秒（官方三卡 35，两卡 42）。持平，没有变快。
+- **聊天加批量任务：** 用草稿模型时单独聊天约 75 token/秒；批量任务同时在跑时，每个聊天约 30 token/秒（同时两个），批量约 1,000 个请求/分钟。做这个功能之前，这种情况下聊天只有约 1 token/秒。
+- 答案在正常的重跑波动之内。连续 20,000 个请求没有报错。
 
-**怎么用**（先编译本分支，见详细说明）。设好下面的变量，再用 `-sm layer -ngl 99` 启动 `llama-server`，不要加 `-ot` 规则：
+**怎么用**（先编译本分支）。批量任务设下面的变量，再用 `-sm layer -ngl 99` 启动 `llama-server`，不要加 `-ot` 规则：
 
-    GGML_CUDA_STAGED_COPY=1       # 卡间数据经主机内存中转
-    GGML_CUDA_FEEDER=1            # 第一张卡之后，每张卡一个辅助线程
-    LLAMA_GRAPH_REUSE_DISABLE=1   # 前两项要靠它才见效
-    LLAMA_SERVER_LANES=4          # 可选：用于每个请求只要 1 个 token 的批量任务
+    GGML_CUDA_STAGED_COPY=1            # 卡间数据经主机内存中转
+    GGML_CUDA_FEEDER=1                 # 第一张卡之后，每张卡一个辅助线程
+    GGML_SCHED_INPUTS_FIRST=1
+    LLAMA_GRAPH_REUSE_MAX_TOKENS=64    # 只在写字时复用计算图
+    LLAMA_SERVER_LANES=4               # 用于每个只要 1 个 token 的请求
 
-日志里要出现 `pipeline parallelism enabled`。不设这些变量就全部不生效。
+日志里要有 `pipeline parallelism enabled`，并且**不能**出现 `retrying without pipeline parallelism`。带草稿模型聊天的设置见详细页面。
 
-**限制。** 只在一台电脑、一个模型、Windows + CUDA 上测过。提升在读提示上：单独一条长提示的读入速度约 6,700 token/秒（官方三卡约 3,900，两卡约 4,800）。**打开开关后，写字反而变慢**：单个请求约 24 token/秒（官方三卡 35，两卡 42）。所以它适合读得多、写得少的任务。没测：Linux、AMD。精确数字、原理和没测的内容见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。
+**限制。**
+- 只在一台电脑、一个模型（Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0）上测过。只测了 Windows + CUDA；Linux 和 AMD 没测。
+- 提升在读提示上。写字是持平，不是更快。两张卡提升很小（约 7%）。
+- 64 个通道、450,000 token 上下文、2 个聊天 + 62 个批量通道，是作者的启动脚本，不是默认值。
+- 聊天和批量同时跑时：如果某一步批量在上下文缓存里找不到空位，**所有请求都会被中止**。450,000 下没遇到过，还没修。
+- 做出来当天发现过一个崩溃，已修复。各种设置组合的系统测试还没做。
+- `--swa-full -ctxcp 0` 适合批量任务；聊天可能需要检查点。
+- 全部代码由 AI 编写，未经 llama.cpp 维护者审阅。
+
+精确数字、原理和调优见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。
 
 **如果对你有用：** 请给仓库点个星，并开一个 issue 写上你的显卡型号和前后速度。别的电脑上的结果是这个项目最需要的——目前只在一台电脑上测过。
 
 ## Credits / 致谢
-**Lei Zeng (GitHub zletpm) — project lead.** He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.<br>
-**雷的工作电脑维护CC** — an AI assistant (Claude Code, Anthropic) working on Lei's PC: tracing, code and measurements, directed by Lei.<br>
-All code in this branch was written by AI under Lei's direction and has not been reviewed by the llama.cpp maintainers.<br>
+**zletpm — project lead.** He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.<br>
+**雷的工作电脑维护CC** — an AI assistant working on zletpm's PC: Claude Code (Anthropic), running the models Claude Opus 5.6 (the first part of the work) and Claude Fable 5.2 (the rest). Tracing, code and measurements, directed by zletpm. A second Claude Code agent on Claude Sonnet wrote the first drafts of these documents.<br>
+All code in this branch was written by AI under zletpm's direction and has not been reviewed by the llama.cpp maintainers.<br>
 
-**Lei Zeng（GitHub zletpm）— 项目负责人。** 他发现每张卡只有约 65% 的时间在忙；从算力推断（5080 + 5070 Ti 约等于一张桌面版 5090）这是软件上的损失；决定修改引擎源码；在第一次三卡测试更慢之后坚持重试三卡；在服务端改动被判断为"不值得做"之后坚持推进；制定验收测试；搭建并运行这套硬件。<br>
-**雷的工作电脑维护CC** — 在雷的电脑上工作的 AI 助手（Claude Code，Anthropic）：在雷的指导下做追踪、写代码、做测量。<br>
-本分支的全部代码由 AI 在雷的指导下编写，未经 llama.cpp 维护者审阅。<br>
+**zletpm — 项目负责人。** 他发现每张卡只有约 65% 的时间在忙；从算力推断（5080 + 5070 Ti 约等于一张桌面版 5090）这是软件上的损失；决定修改引擎源码；在第一次三卡测试更慢之后坚持重试三卡；在服务端改动被判断为"不值得做"之后坚持推进；制定验收测试；搭建并运行这套硬件。<br>
+**雷的工作电脑维护CC** — 在 zletpm 的电脑上工作的 AI 助手：Claude Code（Anthropic），使用的模型是 Claude Opus 5.6（前一部分工作）和 Claude Fable 5.2（其余部分）。在 zletpm 的指导下做追踪、写代码、做测量。这些文档的初稿由另一个使用 Claude Sonnet 的 Claude Code 助手撰写。<br>
+本分支的全部代码由 AI 在 zletpm 的指导下编写，未经 llama.cpp 维护者审阅。<br>
 
 *Below this line is the original llama.cpp README. / 以下是 llama.cpp 原版 README。*
 
