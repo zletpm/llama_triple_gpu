@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
+#include <set>
 #include <exception>
 #include <memory>
 #include <filesystem>
@@ -6264,6 +6265,44 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.res_type          = res_type;
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
+            {
+                // (local) LLAMA_SERVER_MODEL_ALIASES=name,name,...: a request that asks for one of these names gets that name
+                // back in the answer (a client such as Claude Code tracks its context by the model name it asked for)
+                static const std::set<std::string> aliases = [] {
+                    std::set<std::string> res;
+                    const char * v = getenv("LLAMA_SERVER_MODEL_ALIASES");
+                    std::string cur;
+                    for (const char * q = v ? v : ""; ; ++q) {
+                        if (*q == ',' || *q == 0) {
+                            if (!cur.empty()) { res.insert(cur); }
+                            cur.clear();
+                            if (*q == 0) { break; }
+                        } else if (*q != ' ') {
+                            cur += *q;
+                        }
+                    }
+                    return res;
+                }();
+                if (!aliases.empty()) {
+                    // the parsed chat parameters no longer hold the name, so it is read from the request body
+                    std::string asked;
+                    if (data.contains("model") && data.at("model").is_string()) {
+                        asked = data.at("model").get<std::string>();
+                    } else {
+                        try {
+                            const json body = json::parse(req.body);
+                            if (body.is_object() && body.contains("model") && body.at("model").is_string()) {
+                                asked = body.at("model").get<std::string>();
+                            }
+                        } catch (const std::exception &) {
+                            // not JSON: the name stays as it is
+                        }
+                    }
+                    if (aliases.count(asked) > 0) {
+                        task.params.oaicompat_model = asked;
+                    }
+                }
+            }
 
             // prepare child tasks
             if (task.params.n_cmpl > 1) {
