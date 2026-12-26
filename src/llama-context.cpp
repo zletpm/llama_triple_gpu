@@ -994,6 +994,19 @@ void llama_context::sched_reserve() {
         return;
     }
 
+    // (local) the reserve is always made with the layer inputs selected, also while they are paused
+    // (llama_set_embeddings_layer_inp_paused): a reserve made without them leaves a draft model with bad rows afterwards
+    struct layer_inp_guard {
+        llama_context & ctx;
+        const bool swapped;
+        explicit layer_inp_guard(llama_context & c) : ctx(c), swapped(c.layer_inp_paused) {
+            if (swapped) { std::swap(ctx.cparams.embeddings_layer_inp, ctx.layer_inp_saved); }
+        }
+        ~layer_inp_guard() {
+            if (swapped) { std::swap(ctx.cparams.embeddings_layer_inp, ctx.layer_inp_saved); }
+        }
+    } layer_inp_guard_(*this);
+
     sched_need_reserve = false;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
