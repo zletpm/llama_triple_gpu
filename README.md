@@ -105,11 +105,11 @@ Exact numbers, how it works and tuning: [docs/triple-gpu/TRIPLE_GPU.md](docs/tri
 
 ## Credits / 致谢
 **zletpm — project lead.** He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.<br>
-**雷的工作电脑维护CC** — an AI assistant working on zletpm's PC: Claude Code (Anthropic), running the models Claude Opus 5.6 (the first part of the work) and Claude Fable 5.2 (the rest). Tracing, code and measurements, directed by zletpm. A second Claude Code agent on Claude Sonnet wrote the first drafts of these documents.<br>
+**雷的工作电脑维护CC (zletpm's Claude assistant)** — an AI assistant working on zletpm's PC: Claude Code (Anthropic), running the models Claude Opus 5.6 (the first part of the work) and Claude Fable 5.2 (the rest). Tracing, code and measurements, directed by zletpm. A second Claude Code agent on Claude Sonnet wrote the first drafts of these documents.<br>
 All code in this branch was written by AI under zletpm's direction and has not been reviewed by the llama.cpp maintainers.<br>
 
 **zletpm — 项目负责人。** 他发现每张卡只有约 65% 的时间在忙；从算力推断（5080 + 5070 Ti 约等于一张桌面版 5090）这是软件上的损失；决定修改引擎源码；在第一次三卡测试更慢之后坚持重试三卡；在服务端改动被判断为"不值得做"之后坚持推进；制定验收测试；搭建并运行这套硬件。<br>
-**雷的工作电脑维护CC** — 在 zletpm 的电脑上工作的 AI 助手：Claude Code（Anthropic），使用的模型是 Claude Opus 5.6（前一部分工作）和 Claude Fable 5.2（其余部分）。在 zletpm 的指导下做追踪、写代码、做测量。这些文档的初稿由另一个使用 Claude Sonnet 的 Claude Code 助手撰写。<br>
+**雷的工作电脑维护CC (zletpm's Claude assistant)** — 在 zletpm 的电脑上工作的 AI 助手：Claude Code（Anthropic），使用的模型是 Claude Opus 5.6（前一部分工作）和 Claude Fable 5.2（其余部分）。在 zletpm 的指导下做追踪、写代码、做测量。这些文档的初稿由另一个使用 Claude Sonnet 的 Claude Code 助手撰写。<br>
 本分支的全部代码由 AI 在 zletpm 的指导下编写，未经 llama.cpp 维护者审阅。<br>
 
 *Below this line is the original llama.cpp README. / 以下是 llama.cpp 原版 README。*
