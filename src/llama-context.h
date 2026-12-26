@@ -496,6 +496,20 @@ private:
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
+public:
+    // (local) see llama_output_lane_begin
+    struct output_lane {
+        ggml_backend_buffer_ptr buf;
+        ggml_backend_event_ptr  event;
+        const float * data = nullptr;
+    };
+    std::map<int32_t, output_lane> output_lanes;
+    void          output_lane_begin (int32_t lane);
+    bool          output_lane_end   (int32_t lane);
+    const float * output_lane_logits(int32_t lane);
+
+private:
+
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;
     ggml_backend_buffer_ptr buf_layer_inp_dev;

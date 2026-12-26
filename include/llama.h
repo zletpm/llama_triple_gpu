@@ -1167,6 +1167,14 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // (local) output lanes: several decodes in flight, each with its own logits buffer.
+    //   llama_output_lane_begin(ctx, k); llama_decode(...); ok = llama_output_lane_end(ctx, k); ... later: llama_output_lane_logits(ctx, k)
+    // _end returns false if the rows are not in batch order (then use the usual functions). _logits waits for that decode only;
+    // row r belongs to the r-th output of the batch. A lane must be read before it is used again.
+    LLAMA_API void          llama_output_lane_begin (struct llama_context * ctx, int32_t lane);
+    LLAMA_API bool          llama_output_lane_end   (struct llama_context * ctx, int32_t lane);
+    LLAMA_API const float * llama_output_lane_logits(struct llama_context * ctx, int32_t lane);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

@@ -1881,6 +1881,37 @@ json format_response_rerank(
 // other utils
 //
 
+std::vector<llama_token_data> get_token_probabilities_raw(const float * logits, int n_vocab, size_t n_top) {
+    n_top = std::min(n_top, (size_t) n_vocab);
+    // the best n_top in descending order, equal logits: the lower id first
+    std::vector<llama_token_data> top;
+    top.reserve(n_top + 1);
+    for (llama_token id = 0; id < n_vocab; id++) {
+        const float x = logits[id];
+        if (top.size() == n_top && !(x > top.back().logit)) {
+            continue;
+        }
+        size_t k = top.size();
+        top.push_back({ id, x, 0.0f });
+        while (k > 0 && top[k - 1].logit < x) {
+            top[k] = top[k - 1];
+            k--;
+        }
+        top[k] = { id, x, 0.0f };
+        if (top.size() > n_top) {
+            top.pop_back();
+        }
+    }
+    double sum = 0.0;
+    for (int id = 0; id < n_vocab; id++) {
+        sum += expf(logits[id] - top[0].logit);
+    }
+    for (auto & t : top) {
+        t.p = (float) (expf(t.logit - top[0].logit)/sum);
+    }
+    return top;
+}
+
 std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top) {
     std::vector<llama_token_data> cur;
 

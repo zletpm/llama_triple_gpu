@@ -619,6 +619,9 @@ struct server_metrics {
 
 std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top);
 
+// (local) the n_top most likely tokens with their probabilities over the whole vocabulary, from one row of logits
+std::vector<llama_token_data> get_token_probabilities_raw(const float * logits, int n_vocab, size_t n_top);
+
 std::string safe_json_to_str(const json & data);
 
 std::string tokens_to_str(llama_context * ctx, const llama_tokens & tokens);

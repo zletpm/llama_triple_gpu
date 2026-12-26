@@ -5124,6 +5124,48 @@ float * llama_get_logits(llama_context * ctx) {
     return ctx->get_logits();
 }
 
+void llama_context::output_lane_begin(int32_t lane) {
+    std::swap(buf_output, output_lanes[lane].buf); // output_reserve() of the next decode writes into it
+}
+
+bool llama_context::output_lane_end(int32_t lane) {
+    output_lane & l = output_lanes[lane];
+    std::swap(buf_output, l.buf);
+    l.data = logits.data;
+    logits.data = nullptr; // the next decode without a lane sets it again
+    auto * dev = model.dev_output();
+    ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
+    if (backend && !l.event) {
+        l.event.reset(ggml_backend_event_new(dev));
+    }
+    if (l.event) {
+        ggml_backend_event_record(l.event.get(), backend);
+    } else {
+        synchronize();
+    }
+    return output_swaps.empty();
+}
+
+const float * llama_context::output_lane_logits(int32_t lane) {
+    output_lane & l = output_lanes.at(lane);
+    if (l.event) {
+        ggml_backend_event_synchronize(l.event.get());
+    }
+    return l.data;
+}
+
+void llama_output_lane_begin(llama_context * ctx, int32_t lane) {
+    ctx->output_lane_begin(lane);
+}
+
+bool llama_output_lane_end(llama_context * ctx, int32_t lane) {
+    return ctx->output_lane_end(lane);
+}
+
+const float * llama_output_lane_logits(llama_context * ctx, int32_t lane) {
+    return ctx->output_lane_logits(lane);
+}
+
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 

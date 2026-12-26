@@ -1213,6 +1213,16 @@ private:
 
     int n_empty_consecutive = 0;
 
+    // (local) LLAMA_SERVER_LANES=<n>: one-token requests (temperature 0) run as a pipeline: up to n steps of n_ubatch tokens are in
+    // flight, a step is answered as soon as it is done and its slots take the next requests, so the devices do not stand still
+    // between two batches. Any other request switches back to the usual way.
+    struct lane_item  { server_slot * slot; int id_task; int32_t row; };
+    struct lane_batch { int32_t lane; std::vector<lane_item> items; };
+    std::deque<lane_batch> lanes_pending;
+    const int32_t n_lanes = [] { const char * v = getenv("LLAMA_SERVER_LANES"); return v ? std::max(0, std::min(8, atoi(v))) : 0; }();
+    int32_t lane_next  = 0;
+    bool    lane_mode  = false; // a lane decode is being prepared or queued
+
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
 
@@ -3864,6 +3874,8 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                while (!lanes_pending.empty()) { lane_finish(); } // only canceled requests
+
                 metrics_flush_idle();
 
                 return; // skip further processing
@@ -3877,10 +3889,18 @@ private:
             }
         }
 
+        const bool use_lanes = lanes_usable();
+        while (!use_lanes && !lanes_pending.empty()) {
+            lane_finish();
+        }
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
+            lane_mode = use_lanes;
             pre_decode();
+            lane_mode = false;
         } catch (const std::exception & e) {
+            lane_mode = false;
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
 
@@ -3925,6 +3945,19 @@ private:
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
         }
 
+        if (use_lanes) {
+            try {
+                if (lane_step()) {
+                    return;
+                }
+            } catch (const std::exception & e) {
+                lane_mode = false;
+                SRV_ERR("lane_step() failed: %s\n", e.what());
+                abort_all_slots("lane_step() failed: " + std::string(e.what()));
+                return;
+            }
+        }
+
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
@@ -3962,6 +3995,137 @@ private:
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
+            }
+        }
+    }
+
+    // (local) lanes, see lanes_pending
+    static bool lane_task(const server_slot & slot) {
+        const auto & p = slot.task->params;
+        const auto & s = p.sampling;
+        return slot.task->type == SERVER_TASK_TYPE_COMPLETION && p.n_predict == 1 && !p.stream && !p.post_sampling_probs &&
+            !slot.task->is_parent() && !slot.task->is_child() && !slot.need_embd() && !slot.can_speculate() && slot.lora.empty() &&
+            slot.task->decision.label_pos.empty() && s.temp <= 0.0f && s.dynatemp_range == 0.0f && s.mirostat == 0 && s.grammar.empty() &&
+            s.penalty_repeat == 1.0f && s.penalty_freq == 0.0f && s.penalty_present == 0.0f && s.dry_multiplier == 0.0f &&
+            s.logit_bias.empty() && !s.ignore_eos && s.reasoning_budget_tokens < 0 && !s.reasoning_control && !s.backend_sampling;
+    }
+
+    bool lanes_usable() const {
+        if (n_lanes < 2 || spec) {
+            return false;
+        }
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !lane_task(slot)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // queues the batch made by pre_decode(). returns false if the usual way has to go on with it
+    bool lane_step() {
+        if (batch.size() == 0) {
+            if (lanes_pending.empty()) {
+                return false;
+            }
+            lane_finish();
+            return true;
+        }
+
+        lane_batch lb;
+        lb.lane = lane_next;
+        int32_t n_batch = llama_n_ubatch(ctx_tgt);
+        GGML_ASSERT(batch.size() <= n_batch);
+
+        batch.render(0, batch.size());
+        llama_output_lane_begin(ctx_tgt, lb.lane);
+        bool ok = false;
+        lane_mode = true;
+        try {
+            ok = decode(n_batch, 0);
+        } catch (...) {
+            lane_mode = false;
+            llama_output_lane_end(ctx_tgt, lb.lane);
+            throw;
+        }
+        lane_mode = false;
+        const bool in_order = llama_output_lane_end(ctx_tgt, lb.lane);
+        if (!ok) {
+            // no room in the KV cache: finish what is in flight, then the usual way tries again with smaller batches
+            while (!lanes_pending.empty()) {
+                lane_finish();
+            }
+            return false;
+        }
+        GGML_ASSERT(in_order);
+
+        int32_t row = 0;
+        for (int32_t i = 0; i < batch.size(); i++) {
+            if (!batch.tokens[i].output) {
+                continue;
+            }
+            server_slot & slot = slots[batch.tokens[i].id_slot];
+            if (slot.is_processing() && slot.i_batch == i) {
+                slot.i_batch = -1;
+                lb.items.push_back({ &slot, slot.task->id, row });
+            }
+            row++;
+        }
+        lanes_pending.push_back(std::move(lb));
+        lane_next = (lane_next + 1) % n_lanes;
+
+        if ((int32_t) lanes_pending.size() >= n_lanes) {
+            lane_finish();
+        }
+        return true;
+    }
+
+    // waits for the oldest step in flight and answers its requests
+    void lane_finish() {
+        const lane_batch lb = std::move(lanes_pending.front());
+        lanes_pending.pop_front();
+
+        const float * logits = nullptr;
+        queue_tasks.yield_to_queue([&]() {
+            logits = llama_output_lane_logits(ctx_tgt, lb.lane);
+        });
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+        for (const auto & it : lb.items) {
+            server_slot & slot = *it.slot;
+            if (!slot.is_processing() || slot.task->id != it.id_task || slot.state != SLOT_STATE_DONE_PROMPT) {
+                continue; // canceled
+            }
+            std::vector<llama_token_data> cur = get_token_probabilities_raw(logits + (size_t) it.row*n_vocab, n_vocab, std::max(1, slot.task->params.sampling.n_probs));
+
+            slot.state = SLOT_STATE_GENERATING;
+            const llama_token id = cur[0].id;
+            common_sampler_accept(slot.smpl.get(), id, true);
+
+            slot.stats.n_gen = 1;
+            slot.stats.update_prompt_last();
+            slot.t_print_last = ggml_time_us();
+            slot.n_gen_last   = 0;
+            slot.stats.update_gen_last();
+
+            const bool special = params_base.special ||
+                slot.task->params.sampling.preserved_tokens.find(id) != slot.task->params.sampling.preserved_tokens.end();
+
+            completion_token_output result;
+            result.tok          = id;
+            result.text_to_send = common_token_to_piece(slot.ctx_tgt, id, special);
+            result.prob         = 1.0f;
+            if (slot.task->params.sampling.n_probs > 0) {
+                result.prob = cur[0].p;
+                for (const auto & t : cur) {
+                    result.probs.push_back({ t.id, common_token_to_piece(ctx_tgt, t.id, params_base.special), t.p });
+                }
+            }
+
+            if (!process_token(result, slot)) {
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
             }
         }
     }
@@ -4285,7 +4449,7 @@ private:
         });
 
         // process in chunks of params.n_batch
-        int32_t n_batch  = llama_n_batch(ctx_tgt);
+        int32_t n_batch  = lane_mode ? llama_n_ubatch(ctx_tgt) : llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
         auto & alora_scale       = batch.alora_scale;
@@ -5097,7 +5261,7 @@ private:
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            if (ret == 0 && has_output && !lane_mode) {
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -5164,7 +5328,7 @@ private:
             return false; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
-            metrics_post_decode(off, batch.view.size(), has_output);
+            metrics_post_decode(off, batch.view.size(), has_output && !lane_mode);
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
