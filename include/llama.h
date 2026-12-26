@@ -1175,6 +1175,12 @@ extern "C" {
     LLAMA_API bool          llama_output_lane_end   (struct llama_context * ctx, int32_t lane);
     LLAMA_API const float * llama_output_lane_logits(struct llama_context * ctx, int32_t lane);
 
+    // (local) a decode that is not waited for at once: _mark after the decode, later _wait waits for that decode only, not for
+    // the decodes queued after it (lanes). While skip is set, the getters do not synchronize the whole context.
+    LLAMA_API void llama_output_mark(struct llama_context * ctx);
+    LLAMA_API void llama_output_wait(struct llama_context * ctx);
+    LLAMA_API void llama_set_synchronize_skip(struct llama_context * ctx, bool skip);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

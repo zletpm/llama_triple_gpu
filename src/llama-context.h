@@ -505,6 +505,22 @@ public:
     };
     std::map<int32_t, output_lane> output_lanes;
 
+    // the output state of the usual path, kept while a lane decode runs
+    struct output_state {
+        buffer_view<float> logits, embd, embd_nextn;
+        std::vector<buffer_view<float>> embd_layer_inp;
+        std::vector<int32_t> embd_batch_idxs;
+        uint32_t n_outputs = 0;
+        std::vector<int32_t> output_ids;
+        std::vector<swap_info> output_swaps;
+    };
+    output_state lane_saved;
+
+    std::vector<std::pair<ggml_backend_t, ggml_backend_event_ptr>> output_marks;
+    bool synchronize_skip = false;
+    void output_mark();
+    void output_wait();
+
     // (local) see llama_set_embeddings_layer_inp_paused
     bool layer_inp_paused = false;
     decltype(llama_cparams::embeddings_layer_inp) layer_inp_saved;

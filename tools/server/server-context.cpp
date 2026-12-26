@@ -1178,6 +1178,7 @@ private:
     llama_context * ctx_tgt = nullptr;
 
     server_batch batch;
+    server_batch batch_lane; // (local) the lane step that is queued while another decode is in flight
 
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
@@ -1226,6 +1227,8 @@ private:
     int32_t lane_next  = 0;
     bool    lane_mode  = false; // a lane decode is being prepared or queued
     bool    lane_feat_paused = false;
+    bool    decode_async = false; // decode(): submit only, decode_finish() does the rest after llama_output_wait()
+    bool    decode_async_has_output = false;
     int     lane_filter = 0; // pre_decode(): 0 all slots, 1 only the slots with a lane request, 2 only the others
     // LLAMA_SERVER_LANES_MIXED=1: while other requests run, the lane requests stay on the pipeline (each round: a lane step, then the others)
     const bool lanes_mixed = [] { const char * v = getenv("LLAMA_SERVER_LANES_MIXED"); return v && atoi(v) != 0; }();
@@ -1791,6 +1794,7 @@ private:
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
+            batch_lane.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
@@ -3906,6 +3910,7 @@ private:
 
         const bool use_lanes = lanes_usable();
         bool mixed = false;
+        bool mixed_fallback = false;
         if (!use_lanes && lanes_mixed && n_lanes >= 2) {
             for (const auto & slot : slots) {
                 mixed = mixed || (slot.is_processing() && lane_task(slot));
@@ -3920,32 +3925,92 @@ private:
             lane_feat_paused = use_lanes;
         }
         if (mixed) {
-            // first one step of the lane requests, queued; then the other requests the usual way
+            // 1. the other requests are submitted and not waited for, 2. one lane step is queued behind them,
+            // 3. only the other requests are waited for: the lane step computes while their tokens are sampled and drafted
+            bool swapped = false;
             try {
-                if (spec && !lane_feat_paused) {
-                    llama_set_embeddings_layer_inp_paused(ctx_tgt, true, false);
-                    lane_feat_paused = true;
+                if (spec && lane_feat_paused) {
+                    llama_set_embeddings_layer_inp_paused(ctx_tgt, false, false);
+                    lane_feat_paused = false;
                 }
-                lane_filter = 1;
-                lane_mode   = true;
+                lane_filter = 2;
                 pre_decode();
-                lane_mode   = false;
                 lane_filter = 0;
-                if (batch.size() > 0 || !lanes_pending.empty()) {
-                    lane_step();
+
+                const int32_t n_other = batch.size();
+                bool submitted = false;
+                if (n_other > 0 && n_other <= llama_n_batch(ctx_tgt)) {
+                    if (batch.slot_batched) {
+                        common_set_adapter_lora(ctx_tgt, batch.slot_batched->lora);
+                        llama_set_embeddings(ctx_tgt, batch.slot_batched->need_embd());
+                    }
+                    int32_t n_batch = llama_n_batch(ctx_tgt);
+                    batch.render(0, n_other);
+                    decode_async = true;
+                    submitted = decode(n_batch, 0);
+                    decode_async = false;
                 }
+
+                if (n_other == 0 || submitted) {
+                    std::swap(batch, batch_lane);
+                    swapped = true;
+                    if (spec && !lane_feat_paused) {
+                        llama_set_embeddings_layer_inp_paused(ctx_tgt, true, false);
+                        lane_feat_paused = true;
+                    }
+                    // LLAMA_SERVER_LANES_PER_ROUND=<n>: lane steps queued per round of the other requests (default 1): more is
+                    // faster for the lane requests and slower for the others
+                    static const int lanes_per_round = [] { const char * v = getenv("LLAMA_SERVER_LANES_PER_ROUND"); return v ? std::max(1, std::min(8, atoi(v))) : 1; }();
+                    for (int k = 0; k < (submitted ? lanes_per_round : 1); k++) {
+                        lane_filter = 1;
+                        lane_mode   = true;
+                        pre_decode();
+                        lane_mode   = false;
+                        lane_filter = 0;
+                        if (batch.size() == 0 && (k > 0 || lanes_pending.empty())) {
+                            break;
+                        }
+                        if (!lane_step() && batch.size() > 0) {
+                            throw std::runtime_error("no room in the KV cache for a lane step");
+                        }
+                    }
+                    std::swap(batch, batch_lane);
+                    swapped = false;
+
+                    if (submitted) {
+                        queue_tasks.yield_to_queue([&]() {
+                            llama_output_wait(ctx_tgt);
+                        });
+                        llama_set_synchronize_skip(ctx_tgt, true);
+                        try {
+                            metrics_post_decode(0, batch.view.size(), decode_async_has_output);
+                            decode_tail();
+                            post_decode(n_other, 0);
+                        } catch (...) {
+                            llama_set_synchronize_skip(ctx_tgt, false);
+                            throw;
+                        }
+                        llama_set_synchronize_skip(ctx_tgt, false);
+                    }
+                    return;
+                }
+
+                // the decode did not start (no room): the usual way goes on with this batch, after the lane steps in flight
+                while (!lanes_pending.empty()) {
+                    lane_finish();
+                }
+                mixed_fallback = true;
             } catch (const std::exception & e) {
-                lane_mode   = false;
-                lane_filter = 0;
-                SRV_ERR("lane step failed: %s\n", e.what());
-                abort_all_slots("lane step failed: " + std::string(e.what()));
+                if (swapped) {
+                    std::swap(batch, batch_lane);
+                }
+                decode_async = false;
+                lane_mode    = false;
+                lane_filter  = 0;
+                SRV_ERR("mixed step failed: %s\n", e.what());
+                abort_all_slots("mixed step failed: " + std::string(e.what()));
                 return;
             }
-            if (spec && lane_feat_paused) {
-                llama_set_embeddings_layer_inp_paused(ctx_tgt, false, false);
-                lane_feat_paused = false;
-            }
-            lane_filter = 2;
         }
         if (spec && !use_lanes && !mixed) {
             // back on the usual path, where the draft model reads every batch: it must not meet a prompt it has not seen
@@ -3966,7 +4031,9 @@ private:
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             lane_mode = use_lanes;
-            pre_decode();
+            if (!mixed_fallback) {
+                pre_decode();
+            }
             lane_mode   = false;
             lane_filter = 0;
         } catch (const std::exception & e) {
@@ -5351,7 +5418,7 @@ private:
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output && !lane_mode) {
+            if (ret == 0 && has_output && !lane_mode && !decode_async) {
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -5418,8 +5485,21 @@ private:
             return false; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
+            if (decode_async) {
+                llama_output_mark(ctx_tgt);
+                decode_async_has_output = has_output;
+                return true;
+            }
             metrics_post_decode(off, batch.view.size(), has_output && !lane_mode);
         }
+
+        decode_tail();
+
+        return true;
+    }
+
+    // the part of decode() after the computation is done
+    void decode_tail() {
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
@@ -5463,7 +5543,6 @@ private:
             }
         }
 
-        return true;
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {

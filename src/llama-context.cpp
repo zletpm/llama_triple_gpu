@@ -1195,7 +1195,7 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
-    if (!sched) {
+    if (!sched || synchronize_skip) {
         return;
     }
 
@@ -5149,14 +5149,62 @@ float * llama_get_logits(llama_context * ctx) {
 }
 
 void llama_context::output_lane_begin(int32_t lane) {
+    lane_saved = { logits, embd, embd_nextn, embd_layer_inp, embd_batch_idxs, n_outputs, output_ids, output_swaps };
     std::swap(buf_output, output_lanes[lane].buf); // output_reserve() of the next decode writes into it
+}
+
+void llama_context::output_mark() {
+    if (output_marks.empty()) {
+        for (auto & backend : backends) {
+            auto * dev = ggml_backend_get_device(backend.get());
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            ggml_backend_event_t ev = ggml_backend_event_new(dev);
+            if (ev) {
+                output_marks.emplace_back(backend.get(), ggml_backend_event_ptr(ev));
+            }
+        }
+    }
+    for (auto & m : output_marks) {
+        ggml_backend_event_record(m.second.get(), m.first);
+    }
+}
+
+void llama_context::output_wait() {
+    if (output_marks.empty()) {
+        synchronize();
+        return;
+    }
+    for (auto & m : output_marks) {
+        ggml_backend_event_synchronize(m.second.get());
+    }
+}
+
+void llama_output_mark(llama_context * ctx) {
+    ctx->output_mark();
+}
+
+void llama_output_wait(llama_context * ctx) {
+    ctx->output_wait();
+}
+
+void llama_set_synchronize_skip(llama_context * ctx, bool skip) {
+    ctx->synchronize_skip = skip;
 }
 
 bool llama_context::output_lane_end(int32_t lane) {
     output_lane & l = output_lanes[lane];
     std::swap(buf_output, l.buf);
     l.data = logits.data;
-    logits.data = nullptr; // the next decode without a lane sets it again
+    const bool in_order = output_swaps.empty();
+    // the usual path finds its own outputs again
+    logits = lane_saved.logits; embd = lane_saved.embd; embd_nextn = lane_saved.embd_nextn;
+    embd_layer_inp  = std::move(lane_saved.embd_layer_inp);
+    embd_batch_idxs = std::move(lane_saved.embd_batch_idxs);
+    n_outputs       = lane_saved.n_outputs;
+    output_ids      = std::move(lane_saved.output_ids);
+    output_swaps    = std::move(lane_saved.output_swaps);
     auto * dev = model.dev_output();
     ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
     if (backend && !l.event) {
@@ -5167,7 +5215,7 @@ bool llama_context::output_lane_end(int32_t lane) {
     } else {
         synchronize();
     }
-    return output_swaps.empty();
+    return in_order;
 }
 
 const float * llama_context::output_lane_logits(int32_t lane) {
