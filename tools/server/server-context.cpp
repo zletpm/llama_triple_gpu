@@ -149,6 +149,8 @@ enum slot_state {
     SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
 };
 
+int server_draft_slots(); // (local) server-slot-sched.cpp
+
 struct server_slot; // forward declaration
 
 struct server_batch {
@@ -1487,6 +1489,10 @@ private:
                 params_dft.load_progress_callback           = load_progress_callback;
                 params_dft.load_progress_callback_user_data = &load_progress_spec;
 
+                // (local) the draft context has sequences only for the slots that draft
+                if (server_draft_slots() > 0) {
+                    params_dft.n_parallel = std::min(params_dft.n_parallel, server_draft_slots());
+                }
                 spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
                 model_dft = spec_init->model();
                 ctx_dft   = spec_init->context();
@@ -1636,7 +1642,7 @@ private:
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
-                spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
+                spec.reset(common_speculative_init(params_base.speculative, server_draft_slots() > 0 ? std::min(params_base.n_parallel, server_draft_slots()) : params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
                 if (params_base.speculative.has_synth()) {
@@ -1713,8 +1719,12 @@ private:
             slot.id      = i;
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
-            slot.mem.init(ctx_tgt, ctx_dft);
-            slot.spec    = spec.get();
+            const bool slot_drafts = server_draft_slots() <= 0 || slot.id < server_draft_slots();
+            if (!slot_drafts) {
+                slot.ctx_dft = nullptr;
+            }
+            slot.mem.init(ctx_tgt, slot_drafts ? ctx_dft : nullptr);
+            slot.spec    = slot_drafts ? spec.get() : nullptr;
             slot.n_ctx   = n_ctx_slot();
 
             slot.mctx                   = mctx;
@@ -4084,7 +4094,7 @@ private:
 
         int32_t row = 0;
         for (int32_t i = 0; i < batch.size(); i++) {
-            slots[batch.tokens[i].id_slot].lane_dirty = true;
+            if (slots[batch.tokens[i].id_slot].spec) { slots[batch.tokens[i].id_slot].lane_dirty = true; } // only slots that draft
             if (!batch.tokens[i].output) {
                 continue;
             }

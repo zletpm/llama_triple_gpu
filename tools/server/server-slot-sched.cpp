@@ -948,10 +948,29 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
-server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
+// (local) LLAMA_DRAFT_SLOTS=<n>: only the first n slots have the draft model. Requests that write text go to them,
+// one-token requests to the other slots (unless the request names a slot).
+int server_draft_slots() {
+    static const int n = [] { const char * v = getenv("LLAMA_DRAFT_SLOTS"); return v ? std::max(0, atoi(v)) : 0; }();
+    return n;
+}
+
+server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots_all, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
     const server_slot_info * ret = nullptr;
 
     bool update_cache = false;
+
+    std::vector<server_slot_info> slots_part;
+    const int n_draft_slots = server_draft_slots();
+    if (n_draft_slots > 0 && n_draft_slots < (int) slots_all.size() && task.id_slot == -1) {
+        const bool one_token = task.params.n_predict == 1;
+        for (const auto & slot : slots_all) {
+            if ((slot.id >= n_draft_slots) == one_token) {
+                slots_part.push_back(slot);
+            }
+        }
+    }
+    const std::vector<server_slot_info> & slots = slots_part.empty() ? slots_all : slots_part;
 
     // a new request would take the cells that a paused request needs to resume, so it waits
     for (const auto & slot : slots) {
