@@ -2384,6 +2384,28 @@ static ggml_cuda_feeder * ggml_cuda_feeder_of(const ggml_backend_cuda_context * 
     if (!create) { return nullptr; }
     return (g_feeders[ctx] = std::make_unique<ggml_cuda_feeder>(ctx->device)).get();
 }
+// Small steps (a few tokens, as when text is written) go the usual way: there the copy through host memory and the queue cost more
+// than they give (measured: 24 instead of 35 tokens per second for one writer). The last copy into a device decides for its step.
+// GGML_CUDA_FEEDER_MIN_BYTES: steps whose input from the previous device is smaller are small (default 1 MiB, 0 = never).
+static size_t ggml_cuda_feeder_min_bytes() {
+    static const size_t n = [] { const char * v = getenv("GGML_CUDA_FEEDER_MIN_BYTES"); return v != nullptr ? (size_t) atoll(v) : (size_t) 1 << 20; }();
+    return n;
+}
+static std::map<const void *, bool> g_feeder_small; // by backend context, under g_feeders_mutex
+static void ggml_cuda_feeder_set_small(const ggml_backend_cuda_context * ctx, bool small) {
+    std::lock_guard<std::mutex> l(g_feeders_mutex);
+    g_feeder_small[ctx] = small;
+}
+// the queue to use for new work of the backend: none while its steps are small, then what is still queued is finished first
+static ggml_cuda_feeder * ggml_cuda_feeder_active(const ggml_backend_cuda_context * ctx) {
+    ggml_cuda_feeder * w = ggml_cuda_feeder_of(ctx);
+    if (w == nullptr) { return nullptr; }
+    bool small;
+    { std::lock_guard<std::mutex> l(g_feeders_mutex); auto it = g_feeder_small.find(ctx); small = it != g_feeder_small.end() && it->second; }
+    if (small) { w->drain(); return nullptr; }
+    return w;
+}
+
 // waits until a queued record of the event has been given to the device
 static void ggml_cuda_feeder_wait_event(const void * event) {
     if (!ggml_cuda_feeder_enabled()) { return; }
@@ -2436,7 +2458,7 @@ struct ggml_cuda_graph_snapshot {
 
 // runs f now, or in the queue of the backend if it has one
 template <typename F> static void ggml_cuda_feeder_run(ggml_backend_cuda_context * ctx, F && f) {
-    if (ggml_cuda_feeder * w = ggml_cuda_feeder_of(ctx)) { w->push(std::forward<F>(f)); } else { f(); }
+    if (ggml_cuda_feeder * w = ggml_cuda_feeder_active(ctx)) { w->push(std::forward<F>(f)); } else { f(); }
 }
 
 // (local) with GGML_CUDA_FEEDER=1: writes of graph inputs go through pinned memory into the queue of the backend, in order with its graphs.
@@ -2498,7 +2520,7 @@ static bool ggml_cuda_queued_set(int device, void * dst, const void * data, size
     memcpy(h, data, size);
     cudaEvent_t event;
     if (q.events.empty()) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); } else { event = q.events.back(); q.events.pop_back(); }
-    ggml_cuda_set_queue::item it = { size_t(h - q.host), size_t(h - q.host) + ((size + 255) & ~size_t(255)), event, ggml_cuda_feeder_of(q.ctx), 0 };
+    ggml_cuda_set_queue::item it = { size_t(h - q.host), size_t(h - q.host) + ((size + 255) & ~size_t(255)), event, ggml_cuda_feeder_active(q.ctx), 0 };
     auto job = [ctx = q.ctx, dst, h, size, event] {
         CUDA_CHECK(cudaMemcpyAsync(dst, h, size, cudaMemcpyHostToDevice, ctx->stream()));
         CUDA_CHECK(cudaEventRecord(event, ctx->stream()));
@@ -2748,6 +2770,11 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     }
 
     if (backend_src != backend_dst && ggml_cuda_staged_copy_enabled() &&
+            ggml_cuda_get_physical_device(cuda_ctx_src->device) != ggml_cuda_get_physical_device(cuda_ctx_dst->device)) {
+        const bool small = ggml_nbytes(dst) < ggml_cuda_feeder_min_bytes();
+        ggml_cuda_feeder_set_small(cuda_ctx_dst, small);
+    }
+    if (backend_src != backend_dst && ggml_cuda_staged_copy_enabled() && ggml_nbytes(dst) >= ggml_cuda_feeder_min_bytes() &&
             ggml_cuda_get_physical_device(cuda_ctx_src->device) != ggml_cuda_get_physical_device(cuda_ctx_dst->device)) {
         ggml_cuda_staged_copy(cuda_ctx_src, cuda_ctx_dst, src->data, dst->data, ggml_nbytes(dst));
         return true;
@@ -3337,7 +3364,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_now(ggml_backend_t backe
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_cuda_set_queue_register((ggml_backend_cuda_context *) backend->context);
-    if (ggml_cuda_feeder * w = ggml_cuda_feeder_of((ggml_backend_cuda_context *) backend->context)) {
+    if (ggml_cuda_feeder * w = ggml_cuda_feeder_active((ggml_backend_cuda_context *) backend->context)) {
         const int64_t t0 = ggml_time_us(); auto snap = std::make_shared<ggml_cuda_graph_snapshot>(cgraph); g_timeline.wait("snap", t0/1000.0);
         w->push([backend, snap] { GGML_ASSERT(ggml_backend_cuda_graph_compute_now(backend, &snap->graph, false) == GGML_STATUS_SUCCESS); });
         return GGML_STATUS_SUCCESS;
@@ -3348,12 +3375,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
-    if (ggml_cuda_feeder * w = ggml_cuda_feeder_of(cuda_ctx)) {
+    if (ggml_cuda_feeder * w = ggml_cuda_feeder_active(cuda_ctx)) {
         const uint64_t t = w->push([cuda_ctx, e = (cudaEvent_t) event->context] { const double t0 = ggml_time_us()/1000.0; CUDA_CHECK(cudaEventRecord(e, cuda_ctx->stream())); if (g_timeline.f) { char w[64]; snprintf(w, sizeof(w), "rec CUDA%d %p", cuda_ctx->device, (void *) e); g_timeline.wait(w, t0); } });
         std::lock_guard<std::mutex> l(g_feeders_mutex);
         g_feeder_events[event->context] = { w, t };
         return;
     }
+    if (ggml_cuda_feeder_enabled()) { std::lock_guard<std::mutex> l(g_feeders_mutex); g_feeder_events.erase(event->context); }
 
     CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, cuda_ctx->stream()));
 }
@@ -3362,7 +3390,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     if (ggml_backend_is_cuda(backend)) {
-        ggml_cuda_feeder * w = ggml_cuda_feeder_of(cuda_ctx);
+        ggml_cuda_feeder * w = ggml_cuda_feeder_active(cuda_ctx);
         if (w && event->device == backend->device) {
             w->push([cuda_ctx, e = (cudaEvent_t) event->context] { CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), e, 0)); });
             return;

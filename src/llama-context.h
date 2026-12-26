@@ -504,6 +504,11 @@ public:
         const float * data = nullptr;
     };
     std::map<int32_t, output_lane> output_lanes;
+
+    // (local) see llama_set_embeddings_layer_inp_paused
+    bool layer_inp_paused = false;
+    decltype(llama_cparams::embeddings_layer_inp) layer_inp_saved;
+    void set_embeddings_layer_inp_paused(bool pause);
     void          output_lane_begin (int32_t lane);
     bool          output_lane_end   (int32_t lane);
     const float * output_lane_logits(int32_t lane);

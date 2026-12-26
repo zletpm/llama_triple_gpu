@@ -335,6 +335,7 @@ struct server_slot {
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
     int32_t i_batch = -1;
+    bool lane_dirty = false; // (local) its cached prompt was read in a lane step, which the draft model did not see
 
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
@@ -1222,6 +1223,7 @@ private:
     const int32_t n_lanes = [] { const char * v = getenv("LLAMA_SERVER_LANES"); return v ? std::max(0, std::min(8, atoi(v))) : 0; }();
     int32_t lane_next  = 0;
     bool    lane_mode  = false; // a lane decode is being prepared or queued
+    bool    lane_feat_paused = false;
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
@@ -3893,6 +3895,26 @@ private:
         while (!use_lanes && !lanes_pending.empty()) {
             lane_finish();
         }
+        // the draft model does not read lane requests: the target does not copy its layer inputs for them
+        if (spec && use_lanes != lane_feat_paused) {
+            llama_set_embeddings_layer_inp_paused(ctx_tgt, use_lanes);
+            lane_feat_paused = use_lanes;
+        }
+        if (spec && !use_lanes) {
+            // back on the usual path, where the draft model reads every batch: it must not meet a prompt it has not seen
+            for (auto & slot : slots) {
+                if (!slot.lane_dirty) {
+                    continue;
+                }
+                slot.lane_dirty = false;
+                if (slot.state == SLOT_STATE_IDLE || slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    slot.prompt_clear();
+                    if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                        slot.state = SLOT_STATE_STARTED; // read its prompt again from the start
+                    }
+                }
+            }
+        }
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
@@ -4004,14 +4026,15 @@ private:
         const auto & p = slot.task->params;
         const auto & s = p.sampling;
         return slot.task->type == SERVER_TASK_TYPE_COMPLETION && p.n_predict == 1 && !p.stream && !p.post_sampling_probs &&
-            !slot.task->is_parent() && !slot.task->is_child() && !slot.need_embd() && !slot.can_speculate() && slot.lora.empty() &&
+            !slot.task->is_parent() && !slot.task->is_child() && !slot.need_embd() && slot.lora.empty() && // one token: nothing to draft, also with a draft model loaded
+           
             slot.task->decision.label_pos.empty() && s.temp <= 0.0f && s.dynatemp_range == 0.0f && s.mirostat == 0 && s.grammar.empty() &&
             s.penalty_repeat == 1.0f && s.penalty_freq == 0.0f && s.penalty_present == 0.0f && s.dry_multiplier == 0.0f &&
             s.logit_bias.empty() && !s.ignore_eos && s.reasoning_budget_tokens < 0 && !s.reasoning_control && !s.backend_sampling;
     }
 
     bool lanes_usable() const {
-        if (n_lanes < 2 || spec) {
+        if (n_lanes < 2) {
             return false;
         }
         for (const auto & slot : slots) {
@@ -4061,6 +4084,7 @@ private:
 
         int32_t row = 0;
         for (int32_t i = 0; i < batch.size(); i++) {
+            slots[batch.tokens[i].id_slot].lane_dirty = true;
             if (!batch.tokens[i].output) {
                 continue;
             }
@@ -4450,6 +4474,17 @@ private:
 
         // process in chunks of params.n_batch
         int32_t n_batch  = lane_mode ? llama_n_ubatch(ctx_tgt) : llama_n_batch(ctx_tgt);
+        // (local) LLAMA_SERVER_MIX_BATCH=<n>: while a request writes text, at most n prompt tokens of other requests are read per
+        // round, so the writer does not wait for a whole batch (-b) between two tokens. 0 = off
+        static const int32_t mix_batch = [] { const char * v = getenv("LLAMA_SERVER_MIX_BATCH"); return v ? std::max(0, atoi(v)) : 0; }();
+        if (mix_batch > 0 && !lane_mode) {
+            for (const auto & slot : slots) {
+                if (slot.state == SLOT_STATE_GENERATING) {
+                    n_batch = std::min(n_batch, std::max(mix_batch, (int32_t) batch.size() + 1));
+                    break;
+                }
+            }
+        }
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
         auto & alora_scale       = batch.alora_scale;
@@ -5334,7 +5369,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && !lane_mode) { // lane requests write one token and never draft
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);

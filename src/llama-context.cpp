@@ -1733,6 +1733,23 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     }
 }
 
+void llama_context::set_embeddings_layer_inp_paused(bool pause) {
+    if (pause == layer_inp_paused) {
+        return;
+    }
+    synchronize();
+    if (pause) {
+        layer_inp_saved = cparams.embeddings_layer_inp;
+        for (size_t i = 0; i < cparams.embeddings_layer_inp.size(); i++) {
+            cparams.embeddings_layer_inp[i] = false;
+        }
+    } else {
+        cparams.embeddings_layer_inp = layer_inp_saved;
+    }
+    layer_inp_paused   = pause;
+    sched_need_reserve = true;
+}
+
 bool llama_context::set_embeddings_layer_inp_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -2132,7 +2149,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    // (local) LLAMA_GRAPH_REUSE_MAX_TOKENS=<n>: reuse the previous graph only for steps of at most n tokens. A reused graph keeps its
+    // input copy, so the next step waits for the previous one: good for writing token by token, bad for a pipeline of large steps.
+    static const int64_t graph_reuse_max_tokens = [] { const char * v = getenv("LLAMA_GRAPH_REUSE_MAX_TOKENS"); return v ? atoll(v) : INT64_MAX; }();
+    if (!graph_reuse_disable && (int64_t) ubatch.n_tokens <= graph_reuse_max_tokens && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -5226,6 +5246,10 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
+}
+
+void llama_set_embeddings_layer_inp_paused(llama_context * ctx, bool pause) {
+    ctx->set_embeddings_layer_inp_paused(pause);
 }
 
 bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
