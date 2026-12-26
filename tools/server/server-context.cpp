@@ -3921,7 +3921,7 @@ private:
         }
         // the draft model does not read lane requests: the target does not copy its layer inputs for them
         if (spec && !mixed && use_lanes != lane_feat_paused) {
-            llama_set_embeddings_layer_inp_paused(ctx_tgt, use_lanes, false);
+            lane_pause(use_lanes);
             lane_feat_paused = use_lanes;
         }
         if (mixed) {
@@ -3930,7 +3930,7 @@ private:
             bool swapped = false;
             try {
                 if (spec && lane_feat_paused) {
-                    llama_set_embeddings_layer_inp_paused(ctx_tgt, false, false);
+                    lane_pause(false);
                     lane_feat_paused = false;
                 }
                 lane_filter = 2;
@@ -3955,7 +3955,7 @@ private:
                     std::swap(batch, batch_lane);
                     swapped = true;
                     if (spec && !lane_feat_paused) {
-                        llama_set_embeddings_layer_inp_paused(ctx_tgt, true, false);
+                        lane_pause(true);
                         lane_feat_paused = true;
                     }
                     // LLAMA_SERVER_LANES_PER_ROUND=<n>: lane steps queued per round of the other requests (default 1): more is
@@ -4138,6 +4138,15 @@ private:
     }
 
     // (local) lanes, see lanes_pending
+    // LLAMA_SERVER_LANES_PAUSE: 0 = the layer inputs for the draft model are always extracted, 1 = paused for lane steps without
+    // a new reserve (default), 2 = paused with a new reserve
+    void lane_pause(bool pause) {
+        static const int mode = [] { const char * v = getenv("LLAMA_SERVER_LANES_PAUSE"); return v ? atoi(v) : 1; }();
+        if (mode != 0) {
+            llama_set_embeddings_layer_inp_paused(ctx_tgt, pause, mode == 2);
+        }
+    }
+
     static bool lane_task(const server_slot & slot) {
         const auto & p = slot.task->params;
         const auto & s = p.sampling;

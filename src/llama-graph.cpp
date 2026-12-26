@@ -4775,6 +4775,11 @@ void llm_graph_context::build_layer_inp_dev() const {
         return;
     }
 
+    // (local) no layer selected: the extraction is paused (llama_set_embeddings_layer_inp_paused), nothing is written
+    if (std::find(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), true) == cparams.embeddings_layer_inp.end()) {
+        return;
+    }
+
     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
 
     inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
