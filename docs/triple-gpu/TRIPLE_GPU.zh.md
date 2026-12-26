@@ -80,11 +80,49 @@ llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但�
 
 读比不带草稿模型时慢，因为草稿模型也要读一遍。
 
-设了 `LLAMA_DRAFT_SLOTS=2` 后，写字的请求最多同时跑 2 个，再多的排队。
+设了 `LLAMA_DRAFT_SLOTS=<n>` 后，写字的请求最多同时跑 n 个（上表是 2 个），再多的排队。
+
+### 长提示：草稿模型只读结尾
+
+设 `LLAMA_SERVER_DRAFT_TAIL=4096` 后，长提示只把最后 4,096 个 token 喂给草稿模型。它本来就只有 2,048 token 的滑动窗口。
+
+| 提示长度（带草稿模型） | 读入速度 |
+|---|---|
+| 约 31,000 token | 约 6,300 tok/s（不带草稿模型是 7,400） |
+| 约 104,000 token | 约 5,200 tok/s |
+| 约 186,000 token | 约 4,200 tok/s |
+
+### 几个聊天同时写
+
+设 `LLAMA_DFLASH_MERGE_INJECT=1` 后，所有在写的聊天合在一次解码里喂给草稿模型，不再每个聊天单独解码一次。写字速度合计：
+
+| 同时在写的聊天 | 散文，改前 → 改后 | 代码，改前 → 改后 |
+|---|---|---|
+| 1 个 | 约 44 → 55 tok/s | 约 50 → 72 tok/s |
+| 2 个 | 约 69 → 87 tok/s | 约 133 → 156 tok/s |
+| 3 个 | 约 79 → 109 tok/s | 约 154 → 187 tok/s |
+
+测"改后"时电脑也更空闲，所以差距不全是这个开关带来的（只有一个聊天时没有东西可合并）。
+
+### 每步猜几个 token
+
+测过 2、4、6、8。4 和 6 最好：代码用 6 最好，散文两者差不多。我们用 `--spec-draft-n-max 5`，取中间；5 本身还没有干净的测量。
+
+### 一个聊天在读，另一个在写
+
+离结尾还远的长提示，会分成小步排队读，这样正在写的聊天不会被卡住。需要设 `LLAMA_SERVER_LANES` 和 `LLAMA_SERVER_LANES_MIXED=1`；在草稿通道上还要设 `LLAMA_SERVER_DRAFT_TAIL`。每步多大由 `LLAMA_SERVER_READER_CHUNK` 决定（默认一个 `-ub`）。两个聊天同时跑，一个读、一个写：
+
+| 每步大小 | 读 | 写 |
+|---|---|---|
+| 512 token | 约 2,800 tok/s | 8–15 tok/s |
+| 256 token | 约 2,500 tok/s | 5–16 tok/s |
+| 128 token | 1,500–1,600 tok/s | 18–48 tok/s |
+
+我们用 128。
 
 ## 聊天和批量任务同时跑
 
-作者的最终配置：上下文 450,000 token 共享，`-ts 16,19,18`，2 个草稿通道 + 62 个批量通道，4 份输入副本。显存占用：16.3 / 14.5 / 14.7 GB。
+下表是用早先的配置测的（还没有 `LLAMA_SERVER_DRAFT_TAIL`、`LLAMA_SERVER_READER_CHUNK`、`LLAMA_DFLASH_MERGE_INJECT` 这三个开关）：上下文 450,000 token 共享，`-ts 16,19,18`，2 个草稿通道 + 62 个批量通道，4 份输入副本。显存占用：16.3 / 14.5 / 14.7 GB。
 
 | 情况 | 聊天 | 批量请求/分钟 |
 |---|---|---|
@@ -95,6 +133,28 @@ llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但�
 | 同时，`LLAMA_SERVER_LANES_PER_ROUND=3` | 17 tok/s | 1,586 |
 
 做这项工作之前，批量任务旁边的聊天只有约 1 tok/s。
+
+## 现在实际在用的配置
+
+- 上下文 490,000 token，所有通道共用。
+- 64 个通道：3 个带草稿模型的聊天通道，61 个批量通道。
+- 层切分 `-ts 16,19,18`，依次是 RTX 5090 Laptop / RTX 5070 Ti / RTX 5080。
+- KV 缓存 q8_0。加载了图像头。每步猜 5 个 token。
+- 内存里的提示缓存 40 GB，只给聊天通道用。
+- 显存占用约 20.6 / 15.4 / 15.6 GB。
+
+| 情况 | 速度 |
+|---|---|
+| 批量判断，完整配置 | 约 2,100 段/分钟（读入约 8,100 tok/s） |
+| 批量判断，不带草稿模型和聊天通道 | 约 2,300 段/分钟（读入约 8,900 tok/s） |
+| 用 Claude Code 当真实客户端（单独跑）：读 30,600 token | 约 5,300 tok/s |
+| 用 Claude Code 当真实客户端（单独跑）：写字 | 约 95 tok/s |
+
+## 已修复的问题
+
+- 草稿模型只保留窗口时（`LLAMA_DRAFT_SWA_FULL=0`），两个正忙的草稿通道如果开头文字相同，服务会崩溃。现在草稿通道之间不再共享提示开头。
+- 重启后第一个请求如果是长提示，草稿接受率会一直停在 18% 左右。现在预留计算图内存时，总是把给草稿模型的层输入算进去。
+- 长提示分步排队读时，草稿模型可能报 HTTP 500 "inconsistent sequence positions"。现在位置一旦断开，草稿模型的记忆就重新开始。
 
 ## 答案一样吗？
 
@@ -119,23 +179,30 @@ llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但�
 
 上面的批量数字是用 `-ts 15,17,21`（三卡）、`-ts 25,28`（双卡）、`-ctk q8_0 -ctv q8_0 -ctxcp 0 --swa-full` 测的。
 
-### 第二套：带草稿模型聊天 + 批量任务
+### 第二套：带草稿模型聊天 + 批量任务（我们实际在用的）
 
     # 先设上面批量那一套，再加：
     $env:LLAMA_SERVER_LANES_MIXED = '1'
     $env:LLAMA_SERVER_MIX_BATCH = '1024'
-    $env:LLAMA_DRAFT_SLOTS = '2'
+    $env:LLAMA_DRAFT_SLOTS = '3'
     $env:LLAMA_DRAFT_SWA_FULL = '0'
     $env:LLAMA_DFLASH_SWA_BOUND = '1'
-    llama-server -m <MODEL.gguf> -md <DRAFT.gguf> --spec-type draft-dflash2 -ngld 99 -devd CUDA0 --spec-draft-n-max 4 `
+    $env:LLAMA_SERVER_DRAFT_TAIL = '4096'
+    $env:LLAMA_SERVER_READER_CHUNK = '128'
+    $env:LLAMA_DFLASH_MERGE_INJECT = '1'
+    # 可选，给 Claude Code 这类客户端用（见开关表）：
+    $env:LLAMA_SERVER_MODEL_ALIASES = 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5,claude-fable-5-2'
+    llama-server -m <MODEL.gguf> -md <DRAFT.gguf> --spec-type draft-dflash2 -ngld 99 -devd CUDA0 --spec-draft-n-max 5 `
         -ngl 99 -sm layer -dev CUDA0,CUDA1,CUDA2 -ts 16,19,18 --fit off -fa on -ctk q8_0 -ctv q8_0 `
-        -c 450000 -np 64 --kv-unified -ub 512 -b 16384 --cache-ram 0 -ctxcp 0 --swa-full
+        -c 490000 -np 64 --kv-unified -ub 512 -b 16384 --cache-ram 40000 -ctxcp 0 --swa-full
 
-64、450000、2 和 `16,19,18` 是按作者的显卡定的，不是默认值；没设的参数用 llama.cpp 自己的默认值。
+要处理图片，再加 `--mmproj <MMPROJ.gguf>`。
+
+64、490000、3 和 `16,19,18` 是按作者的显卡定的，不是默认值；没设的参数用 llama.cpp 自己的默认值。
 
 ### 批量客户端要怎么发请求
 
-只要 1 个 token 的请求：`n_predict` 1、`temperature` 0、不流式、无语法约束、无惩罚项。有草稿通道时，指定草稿通道以外的通道（这里是 `id_slot` 2 及以上；`judge.py --first-slot 2`）。没指定 `id_slot` 的请求由服务端分流：只要 1 个 token 的去其余通道，其他的去草稿通道。
+只要 1 个 token 的请求：`n_predict` 1、`temperature` 0、不流式、无语法约束、无惩罚项。有草稿通道时，指定草稿通道以外的通道（这里是 `id_slot` 3 及以上；`judge.py --first-slot 3`）。没指定 `id_slot` 的请求由服务端分流：只要 1 个 token 的去其余通道，其他的去草稿通道。其余通道上的请求从不使用内存里的提示缓存。
 
 ## 开关一览
 
@@ -150,9 +217,13 @@ llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但�
 | `LLAMA_SERVER_LANES_PER_ROUND=<n>` | 其他请求每走一轮，排几步批量（1–8）。越大批量越快、聊天越慢。 | 1 |
 | `LLAMA_SERVER_MIX_BATCH=<n>` | 有请求在写字时，每轮最多读别的请求 n 个提示 token。 | 关 |
 | `LLAMA_SERVER_LANES_PAUSE=<0,1,2>` | 带草稿模型时：批量步骤里是否省掉给草稿模型的数据（测试用）。 | 1 |
-| `LLAMA_DRAFT_SLOTS=<n>` | 只有前 n 个通道用草稿模型。 | 所有通道 |
+| `LLAMA_DRAFT_SLOTS=<n>` | 只有前 n 个通道用草稿模型（聊天通道）。没指定通道的请求自动分流：只要 1 个 token 的去其余通道，其他的来这几个通道。只有这几个通道用内存里的提示缓存。 | 所有通道 |
 | `LLAMA_DRAFT_SWA_FULL=0` | 草稿模型只保留它的注意力窗口。 | 跟随 `--swa-full` |
 | `LLAMA_DFLASH_SWA_BOUND=1` | 超出草稿模型窗口的行不再喂给它。 | 关 |
+| `LLAMA_SERVER_DRAFT_TAIL=<n>` | 长提示只把最后 n 个 token 喂给草稿模型。 | 整条提示 |
+| `LLAMA_SERVER_READER_CHUNK=<n>` | 有别的请求在写字时，长提示每个排队步骤读多少 token（16 到 `-ub`）。越小，写字的等得越少，读得越慢。 | 一个 `-ub` |
+| `LLAMA_DFLASH_MERGE_INJECT=1` | 几个聊天同时写时，合在一次解码里喂给草稿模型。 | 每个单独解码 |
+| `LLAMA_SERVER_MODEL_ALIASES=名字,名字,...` | 请求里用了这些模型名之一，回答里就原样返回这个名字。Claude Code 这类客户端按它请求的模型名来算上下文窗口。 | 返回实际加载的模型名 |
 | `GGML_SCHED_COPIES=<n>` | 流水线并行的输入副本数（2–8）。 | 4，和 b13517 相同 |
 | `GGML_SCHED_INPUTS_FIRST=1` | 用户设置的图输入排在该步其他输入之前拷贝。和两个 CUDA 开关一起设。 | 关 |
 | `GGML_CUDA_TIMELINE=<文件>` | 记录每张卡什么时候在算、主机什么时候在等。 | 关 |
@@ -162,7 +233,8 @@ llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但�
 
 - **草稿模型占的显存**取决于主模型的 `--swa-full`：设 `LLAMA_DRAFT_SWA_FULL=0` 和 `LLAMA_DRAFT_SLOTS=2` 后，从 7.8 GB 降到 2.5 GB。
 - **输入副本随上下文变大。** 400,000 token 上下文装不下 8 份（`GGML_SCHED_COPIES=8`）；这时服务会不带流水线并行继续启动，只在日志里写 `retrying without pipeline parallelism`。4 份可以装下 450,000。
-- **每张卡至少留约 1.5 GB 空闲。** 只剩 0.6–1.3 GB 时，聊天从 76 掉到 46 tok/s。
+- **每步猜几个 token：** 4 和 6 最好（代码 6，散文两者差不多）；我们用的 5 还没有干净的测量。
+- **每张卡留一些空闲显存。** 有一次外接卡只剩 0.6–1.3 GB，聊天从 76 掉到 46 tok/s，原因没有查清。现在的设置下外接卡剩约 0.9 和 0.75 GB，写入没有变慢（上下文几乎空时测的）。
 - **KV 缓存用 q4_0** 没有提速，每张卡省约 1.6 GB，有一次测试里答案看起来略差（1,000 条里 953 对 967）。
 
 ## 原理：原来为什么慢
@@ -202,12 +274,15 @@ llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但�
 - 只测了 Windows + CUDA。Linux 和 AMD（HIP）没测，包括能否编译。3 张以上显卡没测。
 - 两张卡提升很小（约 7%）。
 - 提升在读提示上。写字是持平，不是更快。
-- 64 个通道、450,000 上下文、2 + 62 的分法是作者的启动脚本，不是默认值。AI_SETUP.md 的例子用 16 个通道、32K。
+- 一个聊天在读、另一个在写时，按每步 128 token，读会降到约 1,500–1,600 tok/s，大约是单独读时的三分之一甚至更低。这是故意的：写字的聊天不用停。
+- 上下文快装满、外接卡空闲显存不到 1 GB 时的速度没有测过。
+- 所有数字都来自一台电脑、一个模型。
+- 64 个通道、490,000 上下文、3 + 61 的分法是作者的启动脚本，不是默认值。AI_SETUP.md 的例子用 16 个通道、32K。
 - 混合使用时，如果某一步批量在 KV 缓存里找不到空位，**所有请求都会被中止**。450,000 下没遇到过；还没修。
-- 做出来当天发现过一个崩溃并已修复（不带草稿模型的通道写字；草稿模型在显卡上的缓冲区与暂停的层输入）。各种设置组合的系统测试还没做。
+- 代码写出来当天发现过几个崩溃，已修复（例如：不带草稿模型的通道写字时，草稿模型在显卡上的缓冲区与暂停的层输入冲突；另见"已修复的问题"）。各种设置组合的系统测试还没做。
 - `--swa-full` 和 `-ctxcp 0` 是给批量任务用的；聊天可能需要检查点。
 - 全部代码由 AI 编写，未经 llama.cpp 维护者审阅。
-- 另外没测：其他模型、视觉、`test-backend-ops`、`llama-bench`、`llama-perplexity`、长对话。
+- 另外没测：其他模型、视觉（我们的配置加载了图像头，但图片请求没测过）、`test-backend-ops`、`llama-bench`、`llama-perplexity`、长对话。
 
 ## 工具
 
@@ -215,6 +290,8 @@ llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但�
 
 - `ab_test.py`：用编造的请求快速测速。
 - `genspeed.py`：测读和写的速度。`mixtest.py`：批量任务运行时发聊天请求。
+- `longread.py`：测聊天通道读一条长提示的速度。`rwtest.py`、`rw1.py`：一个聊天写、另一个读。
+- `apitest.py`：检查 Anthropic 和 OpenAI 两种格式、工具调用、流式和取消。`cachetest.py`：测聊天隔一会儿回来要多久。
 - `judge.py`：批量任务用的客户端（按 Muse 的对话模板写的）。
 - `run-example.ps1`：作者的启动脚本；`-Draft` 加载草稿模型。
 - `bench.sh`、`trace.sh`：跑一次测试。`timeline.py`、`hosttrace.py`、`eventwait.py`：分析 `GGML_CUDA_TIMELINE` 写出的文件。

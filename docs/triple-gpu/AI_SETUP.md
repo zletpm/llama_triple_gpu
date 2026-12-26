@@ -59,7 +59,8 @@ PowerShell:
 - `-ts`: how many layers each card gets, as a ratio. Start with equal parts, then give faster cards more and cards with less free memory less. The authors used `15,17,21` for a laptop 5090, a 5070 Ti and a 5080.
 - Do not add an `-ot` rule and keep all layers on the cards (`-ngl 99`): otherwise llama.cpp switches pipeline parallelism off and the switches have no effect.
 - `-c` is the context shared by all slots, `-np` the number of requests at once. Set them for your user's work.
-- This is the set for batch jobs. If your user wants to chat with a draft model while batch jobs run, there is a second set of variables in [TRIPLE_GPU.md](TRIPLE_GPU.md) ("Set 2"). Ask first: it needs a draft model file and has one known limit (all requests are aborted if a batch step finds no room in the context memory).
+- This is the set for batch jobs. If your user wants to chat with a draft model while batch jobs run, there is a second set of variables in [TRIPLE_GPU.md](TRIPLE_GPU.md) ("Set 2"). Ask first: it needs a draft model file and has known limits (all requests are aborted if a batch step finds no room in the context memory; while one chat reads a long prompt and another writes, reading drops to about a third of its speed or less). `tools/run-example.ps1 -Draft` is the authors' start script for that set.
+- If your user connects Claude Code or a similar client, set `LLAMA_SERVER_MODEL_ALIASES` to the model names the client asks for (comma separated), so that the answers carry the same name.
 
 ## Step 5: check that it is on
 
@@ -154,7 +155,8 @@ PowerShell：
 - `-ts`：每张卡分到多少层，是个比例。先平分，再给快的卡多一点，给空闲显存少的卡少一点。作者的笔记本 5090、5070 Ti、5080 用的是 `15,17,21`。
 - 不要加 `-ot` 规则，所有层都放在显卡上（`-ngl 99`）：否则 llama.cpp 会关掉流水线并行，这些开关就不起作用。
 - `-c` 是所有通道共用的上下文，`-np` 是同时处理的请求数。按用户的活来定。
-- 这是批量任务那一套。用户如果想在批量任务运行时用草稿模型聊天，[TRIPLE_GPU.zh.md](TRIPLE_GPU.zh.md) 里有第二套变量。先问用户：它需要一个草稿模型文件，并有一个已知限制（某一步批量在上下文缓存里找不到空位时，所有请求都会被中止）。
+- 这是批量任务那一套。用户如果想在批量任务运行时用草稿模型聊天，[TRIPLE_GPU.zh.md](TRIPLE_GPU.zh.md) 里有第二套变量。先问用户：它需要一个草稿模型文件，并有已知限制（某一步批量在上下文缓存里找不到空位时，所有请求都会被中止；一个聊天在读长提示、另一个在写时，读的速度会降到约三分之一甚至更低）。`tools/run-example.ps1 -Draft` 是作者用这一套时的启动脚本。
+- 用户要接 Claude Code 之类的客户端时，把 `LLAMA_SERVER_MODEL_ALIASES` 设成客户端请求的模型名（逗号分隔），回答里就会带同样的名字。
 
 ## 第 5 步：确认已生效
 

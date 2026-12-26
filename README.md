@@ -37,6 +37,8 @@ Measured on one Windows 11 PC (RTX 5090 Laptop + RTX 5070 Ti + RTX 5080) with th
 - **Writing, one request:** about 36 tokens per second (official: 35 on three cards, 42 on two). Equal, not faster.
 - **Writing, many requests at once:** about 600 tokens per second in total with 62 writers (8 writers: about 230, 16: about 320, 32: about 480).
 - **Chat plus batch job:** chat alone about 75 tokens per second with the draft model; with a batch job running, about 30 per chat (two at a time) and about 1,000 batch requests per minute. Before this was built, such a chat got about 1 token per second.
+- **Three chats writing at once:** about 110 tokens per second in total for prose, about 190 for code (draft model, no batch job).
+- **Long prompt with the draft model loaded:** about 6,300 tokens per second at 31,000 tokens, about 4,200 at 186,000.
 - Answers stayed within normal run-to-run noise. 20,000 requests in a row ran without an error.
 
 **Try it** (build this branch first). For batch jobs, set these, then start `llama-server` with `-sm layer -ngl 99` and no `-ot` rule:
@@ -52,9 +54,10 @@ The log must say `pipeline parallelism enabled`, and must **not** say `retrying 
 **Limits.**
 - Tested on one PC and one model (Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0). Windows + CUDA only; Linux and AMD were not tested.
 - The gain is in reading prompts. Writing is equal, not faster. Two cards gain little (about 7%).
-- 64 slots, 450,000 tokens of context and 2 chat + 62 batch slots are the authors' start script, not defaults.
+- While one chat reads a long prompt and another writes, reading drops to about a third of its speed or less, so that writing can go on.
+- 64 slots, 490,000 tokens of context and 3 chat + 61 batch slots are the authors' start script, not defaults.
 - Chat and batch together: if a batch step finds no room in the context memory, **all requests are aborted**. Not seen at 450,000, not fixed.
-- A crash was found and fixed on the day it was built. A systematic test of all setting combinations is still to do.
+- Crashes were found and fixed on the day it was built. A systematic test of all setting combinations is still to do.
 - `--swa-full -ctxcp 0` suit batch jobs; for chat you may want checkpoints.
 - All code was written by AI and has not been reviewed by the llama.cpp maintainers.
 
@@ -82,6 +85,8 @@ Exact numbers, how it works and tuning: [docs/triple-gpu/TRIPLE_GPU.md](docs/tri
 - **写字，单个请求：** 约 36 token/秒（官方三卡 35，两卡 42）。持平，没有变快。
 - **写字，多个请求同时：** 62 路合计约 600 token/秒（8 路约 230，16 路约 320，32 路约 480）。
 - **聊天加批量任务：** 用草稿模型时单独聊天约 75 token/秒；批量任务同时在跑时，每个聊天约 30 token/秒（同时两个），批量约 1,000 个请求/分钟。做这个功能之前，这种情况下聊天只有约 1 token/秒。
+- **三个聊天同时写：** 合计散文约 110 token/秒，代码约 190 token/秒（用草稿模型，不跑批量）。
+- **带草稿模型读长提示：** 31,000 token 时约 6,300 token/秒，186,000 token 时约 4,200 token/秒。
 - 答案在正常的重跑波动之内。连续 20,000 个请求没有报错。
 
 **怎么用**（先编译本分支）。批量任务设下面的变量，再用 `-sm layer -ngl 99` 启动 `llama-server`，不要加 `-ot` 规则：
@@ -97,9 +102,10 @@ Exact numbers, how it works and tuning: [docs/triple-gpu/TRIPLE_GPU.md](docs/tri
 **限制。**
 - 只在一台电脑、一个模型（Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0）上测过。只测了 Windows + CUDA；Linux 和 AMD 没测。
 - 提升在读提示上。写字是持平，不是更快。两张卡提升很小（约 7%）。
-- 64 个通道、450,000 token 上下文、2 个聊天 + 62 个批量通道，是作者的启动脚本，不是默认值。
+- 一个聊天在读长提示、另一个在写时，读的速度会降到约三分之一甚至更低，好让写字不停。
+- 64 个通道、490,000 token 上下文、3 个聊天 + 61 个批量通道，是作者的启动脚本，不是默认值。
 - 聊天和批量同时跑时：如果某一步批量在上下文缓存里找不到空位，**所有请求都会被中止**。450,000 下没遇到过，还没修。
-- 做出来当天发现过一个崩溃，已修复。各种设置组合的系统测试还没做。
+- 做出来当天发现过几个崩溃，已修复。各种设置组合的系统测试还没做。
 - `--swa-full -ctxcp 0` 适合批量任务；聊天可能需要检查点。
 - 全部代码由 AI 编写，未经 llama.cpp 维护者审阅。
 
