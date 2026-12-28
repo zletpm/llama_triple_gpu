@@ -1,7 +1,7 @@
 # llama-muse
 
-**A llama.cpp fork for running Muse on NVIDIA cards. On the same three cards it runs 2× as fast as the official llama.cpp.** Based on [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517.
-**适合跑 Muse 的 llama.cpp 分支，用英伟达显卡。同样的三张卡，速度是官方原版 llama.cpp 的 2 倍。** 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517。
+**Official llama.cpp, optimized for Muse on NVIDIA cards, above all with several cards: the same three cards run 2× as fast as the official build.** Based on [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517.
+**基于官方 llama.cpp，优化了 Muse 在英伟达显卡上的表现，特别是多卡速度：同样的三张卡，速度是官方原版的 2 倍。** 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517。
 
 ## One-click setup: copy this to your AI assistant / 一键部署：复制到你的 AI 助手
 
