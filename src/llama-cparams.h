@@ -50,6 +50,7 @@ struct llama_cparams {
     bool auto_fcdw;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
+    bool mask_range;         // with fused_kv_rows: the KQ mask is two row ranges per token instead of a [n_kv_rows, n_batch] table (LLAMA_MASK_RANGE)
     bool no_perf;
     bool op_offload;
     bool kv_unified;

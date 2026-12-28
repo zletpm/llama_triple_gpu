@@ -1217,6 +1217,13 @@ public:
         }
     }
 
+    // (local) LLAMA_SPEC_PHASE_TRACE=<file>: the parts of the draft side of a step, in ms on the clock of GGML_CUDA_TIMELINE
+    static void spc_phase(const char * what, int64_t t0_us) {
+        static FILE * f = [] { const char * v = getenv("LLAMA_SPEC_PHASE_TRACE"); return v ? fopen(v, "w") : (FILE *) nullptr; }();
+        static int n = 0;
+        if (f) { fprintf(f, "P,%s,%.3f,%.3f\n", what, t0_us/1000.0, ggml_time_us()/1000.0); if ((++n & 63) == 0) { fflush(f); } }
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -1393,6 +1400,7 @@ public:
 
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
+                const int64_t t_ph0 = ggml_time_us();
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
@@ -1406,13 +1414,18 @@ public:
                     }
                 }
 
+                spc_phase("inj_feat", t_ph0);
+                const int64_t t_ph1 = ggml_time_us();
                 batch_inject.clear();
                 for (int32_t i = 0; i < n_chunk; ++i) {
                     const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
+                spc_phase("inj_batch", t_ph1);
+                const int64_t t_ph2 = ggml_time_us();
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                spc_phase("inj_proc", t_ph2);
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
@@ -1818,6 +1831,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+        const int64_t t_ph0 = ggml_time_us();
 
         batch.clear();
 
@@ -1850,7 +1864,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
+        spc_phase("dr_batch", t_ph0);
+        const int64_t t_ph1 = ggml_time_us();
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        spc_phase("dr_proc", t_ph1);
+        const int64_t t_ph2 = ggml_time_us();
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1942,6 +1960,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
             }
         }
+        spc_phase("dr_walk", t_ph2);
     }
 };
 

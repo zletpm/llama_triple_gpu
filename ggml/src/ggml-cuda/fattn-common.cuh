@@ -535,6 +535,8 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return block_q4_0{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
+    } else if constexpr (type == GGML_TYPE_Q5_1) {
+        return block_q5_1{};
     } else {
         static_assert(type == -1, "bad type");
     }
@@ -739,6 +741,15 @@ static __global__ void flash_attn_stream_k_fixup_general(
 template <int ncols1>
 void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
 
+void launch_fattn_range_to_KV_max(
+        cudaStream_t stream, const int32_t * range, int * KV_max, int ncols1, int ne31, int ne33, int ntiles_x, int n_seq);
+
+// Range mask (only with kv_rows): instead of one f16 value per (mask column, query), src[3] is I32 [4, n_batch, 1, ne33] and
+// query j of a slice attends to the mask columns r[0] <= c < r[1]. The kernels get the same pointer with the mask stride s31 == 0.
+static inline bool ggml_cuda_fattn_mask_is_range(const ggml_tensor * mask) {
+    return mask != nullptr && mask->type == GGML_TYPE_I32;
+}
+
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
 
@@ -778,7 +789,9 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    const bool mask_range = ggml_cuda_fattn_mask_is_range(mask);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || mask_range);
+    GGML_ASSERT(!mask_range || (kv_rows && !bias_indexed && !use_sparse && mask->ne[0] == 4 && mask->ne[2] == 1));
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -929,9 +942,14 @@ void launch_fattn(
         const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
 
         KV_max.alloc(ne_KV_max);
-        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
-        launch_fattn_mask_to_KV_max<ncols1>(launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+        if (mask_range) {
+            launch_fattn_range_to_KV_max(main_stream, (const int32_t *) mask->data, KV_max.ptr,
+                ncols1, mask->ne[1], mask->ne[3], ntiles_x, Q->ne[3]);
+        } else {
+            ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
+            launch_fattn_mask_to_KV_max<ncols1>(launch_params,
+                (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1073,7 +1091,7 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        mask && !mask_range ? int32_t(mask->nb[1] / sizeof(half)) : 0, // s31 == 0 with a mask: range mask
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,

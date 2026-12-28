@@ -158,6 +158,10 @@ public:
     //
 
     uint32_t get_size()     const;
+
+    void set_reuse_own_only(bool value) override { reuse_own_only = value; } // (local) see llama_memory_i
+    uint32_t get_n_free() const;
+    bool reuse_own_only = false;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
@@ -201,7 +205,8 @@ public:
     static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
 
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
-    uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
+    // grouped: the length of the grouped lists used by range masks (see llama_kv_cells::get_seq_cells_grouped)
+    uint32_t get_n_kv_rows(const llama_ubatch & ubatch, bool grouped = false) const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -430,7 +435,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
-    uint32_t get_n_kv_rows() const;
+    uint32_t get_n_kv_rows(bool grouped = false) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -508,4 +513,7 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // length of the grouped lists, computed on first use for the current ubatch (-1: not computed)
+    mutable int64_t n_kv_rows_grouped = -1;
 };

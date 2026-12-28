@@ -74,9 +74,10 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
-    const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
-    const auto     n_tokens  = ubatch.n_tokens;
+    const bool     want_range = cparams.mask_range && cparams.causal_attn;
+    const uint32_t n_kv_rows  = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows(want_range) : 0;
+    const uint32_t n_slices   = llama_kv_cache::get_n_kv_slices(ubatch);
+    const auto     n_tokens   = ubatch.n_tokens;
 
     // the current ubatch uses rows only when rows are enabled and it can split into streams
     const bool use_rows = n_kv_rows > 0 && n_slices > 0;
@@ -90,11 +91,15 @@ static bool can_reuse_attn_mask(
         return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
     }
 
+    if (want_range != attn_mask.range) {
+        return false;
+    }
+
     bool res = true;
     res &= attn_mask.n_kv == mctx->get_n_kv();
     res &= attn_mask.rows->ne[0] == n_kv_rows;
     res &= attn_mask.rows->ne[1] == n_slices;
-    res &= attn_mask.raw->ne[0] == n_kv_rows;
+    res &= attn_mask.raw->ne[0] == (want_range ? 4 : n_kv_rows);
     res &= attn_mask.raw->ne[1] == n_tokens/n_slices;
     res &= attn_mask.raw->ne[3] == n_slices;
 
@@ -111,7 +116,8 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const bool     want_range = cparams.mask_range && cparams.causal_attn;
+    const uint32_t n_kv_rows  = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows(want_range) : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -123,9 +129,17 @@ static llm_attn_mask build_attn_inp_attn_mask(
         ggml_set_input(attn_mask.rows);
         ggml_set_name(attn_mask.rows, "attn_inp_kv_rows");
 
-        attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
-        ggml_set_input(attn_mask.raw);
-        ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        if (want_range) {
+            // no table: two row ranges per token, 16 bytes each
+            attn_mask.range = true;
+            attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 4, ubatch.n_tokens/n_slices, 1, n_slices);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_range");
+        } else {
+            attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        }
     }
 
     return attn_mask;

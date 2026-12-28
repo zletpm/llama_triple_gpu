@@ -493,6 +493,33 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // (local) LLAMA_GRAPH_REUSE_ALT=1, DFlash draft contexts only: a second scheduler with its own (small) compute buffers and
+    // its own graph results. Such a context computes two graphs in turn every step (inject the target features, draft the
+    // block); with one scheduler each of them is built and allocated again every time. sched/gf_res_prev are always the ones
+    // in use, the others wait here. Large graphs (more tokens than a reused graph may have) only go to the first scheduler
+    ggml_backend_sched_ptr sched_alt;
+    std::array<llm_graph_result_ptr, 2> gf_res_alt;
+    llm_graph_result * gf_res_alt_active = nullptr;
+    bool sched_is_alt = false;         // sched is the second scheduler at the moment
+    bool graph_alt_swap();             // false: there is no second scheduler and none could be made
+    void graph_alt_drop(bool destroy); // back to the first scheduler, the second one forgets its graph (or is freed)
+
+    // (local) priority steps, see llama_priority_begin: a second set of backends (own device queues) with a scheduler of its own
+    // (own compute buffers) and its own graph results. While prio_active they are swapped in for the usual ones
+    std::vector<ggml_backend_ptr> backends_prio;
+    std::vector<ggml_backend_t>   backend_ptrs_prio;
+    ggml_backend_t                backend_cpu_prio = nullptr;
+    std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns_prio;
+    ggml_backend_sched_ptr sched_prio;
+    std::array<llm_graph_result_ptr, 2> gf_res_prio;
+    llm_graph_result * gf_res_prio_active = nullptr;
+    void (*prio_section_fn)(bool) = nullptr;
+    bool prio_active = false; // the priority set is the one in use
+    bool prio_marked = false; // output_mark() was called for a priority decode, the next output_wait() waits for it
+    bool prio_failed = false; // the backends could not be made, do not try again
+    void priority_swap();
+    void priority_drop(bool destroy); // the priority scheduler forgets its graphs (or everything is freed)
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -517,9 +544,12 @@ public:
     output_state lane_saved;
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_event_ptr>> output_marks;
+    std::vector<std::pair<ggml_backend_t, ggml_backend_event_ptr>> output_marks_prio; // (local) see llama_priority_begin
     bool synchronize_skip = false;
     void output_mark();
     void output_wait();
+    bool priority_begin();
+    void priority_end();
 
     // (local) see llama_set_embeddings_layer_inp_paused
     bool layer_inp_paused = false;

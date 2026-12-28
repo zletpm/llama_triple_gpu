@@ -183,6 +183,9 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+    bool side = false; // (local) see ggml_backend_cuda_set_side
+    struct deferred_read { const char * src; void * dst; size_t size; };
+    std::vector<deferred_read> side_reads; // (local) large reads of a side backend, made by ggml_backend_cuda_synchronize
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

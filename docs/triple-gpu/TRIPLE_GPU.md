@@ -306,3 +306,17 @@ MIT, the same as llama.cpp. The upstream copyright stays.
 zletpm. He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.
 zletpm's Claude assistant — an AI assistant working on zletpm's PC: Claude Code (Anthropic), running the models Claude Opus 5.6 (the first part of the work) and Claude Fable 5.2 (the rest). Tracing, code and measurements, directed by zletpm. A second Claude Code agent on Claude Sonnet wrote the first drafts of these documents.
 All code in this branch was written by AI under zletpm's direction and has not been reviewed by the llama.cpp maintainers.
+
+## Switches added on 2026-12-28
+
+All off by default.
+
+| Switch | What it does |
+|---|---|
+| `LLAMA_MTMD_WINDOW_ATTN=1` | Muse image head: the window layers attend per window instead of full attention under a mask. About 2× faster per image, also on one card. |
+| no `--swa-full`, with `LLAMA_SERVER_SHARE_SWA=1`, `LLAMA_KV_SWA_EXTRA=65536`, `LLAMA_SERVER_REUSE_WHOLE_SWA=1` | Sliding-window layers keep only the window. About 12 GB less VRAM at 1,000,000 tokens of context here. Rolling back far needs context checkpoints (`-ctxcp`). |
+| `LLAMA_KV_ROWS_RESERVE=<rows>` | The reserved compute buffer counts at most this many rows per sequence (about 0.8 GB less per card here at 700000). |
+| `LLAMA_SERVER_CKPT_SHORT_TAIL=64`, `LLAMA_SERVER_CKPT_SKIP_ONE_TOKEN=1` | Fewer checkpoints for short prompt tails and for one-token requests. |
+| `LLAMA_SERVER_IMAGE_CACHE_MB`, `LLAMA_SERVER_IMAGE_ASYNC=1`, `LLAMA_SERVER_IMAGE_PART=<rows>` | Image head results cached in RAM, image head off the main thread, image rows in parts so that writing goes on. |
+| `LLAMA_SERVER_LANES_PRIORITY=1`, `GGML_CUDA_KEEP_BUSY=<device>` | Writing steps go first beside other load; a tiny kernel keeps a laptop card from clocking down. |
+| `GGML_CUDA_TIMELINE=<file>`, `GGML_CUDA_OP_PROFILE=1`, `LLAMA_SERVER_PHASE_TRACE=<file>` | Diagnostics: when each card computes. |

@@ -204,6 +204,78 @@ int32_t mtmd_helper_decode_image_chunk(
     return 0;
 }
 
+bool mtmd_helper_image_chunk_can_split(mtmd_context * ctx, struct llama_context * lctx, const mtmd_input_chunk * chunk) {
+    if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+        return false;
+    }
+    const llama_model * model = llama_get_model(lctx);
+    if (llama_model_has_encoder(model) && llama_model_has_decoder(model)) {
+        return false;
+    }
+    return !mtmd_decode_use_non_causal(ctx, chunk);
+}
+
+// (local) see mtmd-helper.h: the same batch as mtmd_helper_decode_image_chunk() makes, one part of it is decoded
+int32_t mtmd_helper_decode_image_chunk_part(
+        mtmd_context * ctx,
+        struct llama_context * lctx,
+        const mtmd_input_chunk * chunk,
+        float * encoded_embd,
+        llama_pos n_past,
+        llama_seq_id seq_id,
+        int32_t offset,
+        int32_t n_part,
+        mtmd_helper_post_decode_callback callback,
+        void * user_data) {
+    if (!mtmd_helper_image_chunk_can_split(ctx, lctx, chunk)) {
+        LOG_ERR("failed to decode chunk: it cannot be decoded in parts\n");
+        return -1;
+    }
+    auto chunk_type = mtmd_input_chunk_get_type(chunk);
+    const llama_model * model = llama_get_model(lctx);
+    int n_mmproj_embd = llama_model_n_embd_inp(model);
+    int n_pos_per_embd = mtmd_decode_use_mrope(ctx) ? 4 : 1;
+    int32_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
+    if (offset < 0 || n_part <= 0 || offset + n_part > n_tokens) {
+        LOG_ERR("failed to decode chunk: part [%d, %d) of %d rows\n", offset, offset + n_part, n_tokens);
+        return -1;
+    }
+    decode_embd_batch batch_embd(encoded_embd, n_tokens, n_pos_per_embd, n_mmproj_embd);
+
+    if (mtmd_decode_use_mrope(ctx)) {
+        if (chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            const auto image_tokens = mtmd_input_chunk_get_tokens_image(chunk);
+            if (!image_tokens) {
+                LOG_ERR("failed to decode chunk: image tokens are null\n");
+                return -1;
+            }
+            const auto n_img = mtmd_image_tokens_get_n_tokens(image_tokens);
+            std::vector<mtmd_decoder_pos> rel_pos(n_img);
+            mtmd_helper_image_get_decoder_pos(image_tokens, n_past, rel_pos.data());
+            batch_embd.set_position_mrope_2d(rel_pos, seq_id);
+        } else {
+            batch_embd.set_position_mrope_1d(n_past, seq_id);
+        }
+    } else {
+        batch_embd.set_position_normal(n_past, seq_id);
+    }
+
+    int32_t ret = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, offset, n_part));
+    if (ret != 0) {
+        LOG_ERR("failed to decode a part of the chunk\n");
+        return ret;
+    }
+    if (callback != nullptr) {
+        const mtmd_helper_embd_batch view = batch_embd.get_view(offset, n_part);
+        ret = callback(&view, user_data);
+        if (ret != 0) {
+            LOG_ERR("post-decode callback failed\n");
+            return ret;
+        }
+    }
+    return 0;
+}
+
 int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
         struct llama_context * lctx,
         const mtmd_input_chunk * chunk,

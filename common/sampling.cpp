@@ -15,6 +15,10 @@
 #include <random>
 #include <unordered_map>
 #include <vector>
+#include <functional>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -170,6 +174,87 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    // (local) LLAMA_SAMPLER_FAST_TOPK=1: when top-k is the first sampler that does anything (apart from a logit bias), only the
+    // tokens that can reach the top-k are made candidates: one pass over the logits, not a table of the whole vocabulary that the
+    // top-k then sorts. fast_k = 0: off. The outcome is the one of the usual way, except for the order of tokens with equal logits
+    int32_t                  fast_k = 0;
+    std::vector<llama_token> fast_bias; // tokens with a logit bias: always candidates
+    std::vector<float>       fast_heap;
+    std::vector<llama_token> fast_ids;
+
+    bool set_logits_fast(struct llama_context * ctx, int idx) {
+        if (fast_k <= 0 || llama_get_sampled_probs_ith(ctx, idx) || llama_get_sampled_logits_ith(ctx, idx)) {
+            return false;
+        }
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        const int m       = fast_k + (int) fast_bias.size(); // a bias can take that many tokens out of the top-k
+        if (m * 8 >= n_vocab) {
+            return false;
+        }
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+
+        // the m largest logits in a min-heap; a token is kept if it is not below the heap's smallest when it is seen
+        const auto gt = std::greater<float>();
+        fast_heap.clear();
+        fast_ids.clear();
+        int t = 0;
+        for (; t < m; t++) {
+            fast_heap.push_back(logits[t] == logits[t] ? logits[t] : -INFINITY);
+            fast_ids.push_back(t);
+        }
+        std::make_heap(fast_heap.begin(), fast_heap.end(), gt);
+        float thr = fast_heap.front();
+        auto see = [&](int tok) {
+            const float x = logits[tok];
+            if (x >= thr) {
+                fast_ids.push_back(tok);
+                if (x > thr) {
+                    std::pop_heap(fast_heap.begin(), fast_heap.end(), gt);
+                    fast_heap.back() = x;
+                    std::push_heap(fast_heap.begin(), fast_heap.end(), gt);
+                    thr = fast_heap.front();
+                }
+            }
+        };
+#if defined(_M_X64) || defined(__SSE2__)
+        for (; t + 16 <= n_vocab; t += 16) {
+            const __m128 v = _mm_set1_ps(thr);
+            const __m128 a = _mm_or_ps(_mm_or_ps(_mm_cmpge_ps(_mm_loadu_ps(logits + t),     v), _mm_cmpge_ps(_mm_loadu_ps(logits + t + 4),  v)),
+                                       _mm_or_ps(_mm_cmpge_ps(_mm_loadu_ps(logits + t + 8), v), _mm_cmpge_ps(_mm_loadu_ps(logits + t + 12), v)));
+            if (_mm_movemask_ps(a) != 0) {
+                for (int j = 0; j < 16; j++) {
+                    see(t + j);
+                }
+            }
+        }
+#endif
+        for (; t < n_vocab; t++) {
+            see(t);
+        }
+
+        // thr is the m-th largest logit now: the tokens that were kept below it go, the biased tokens come in. In token order,
+        // as in the table of the whole vocabulary
+        size_t n = 0;
+        for (const llama_token tok : fast_ids) {
+            if (logits[tok] >= thr) {
+                fast_ids[n++] = tok;
+            }
+        }
+        fast_ids.resize(n);
+        if (!fast_bias.empty()) {
+            fast_ids.insert(fast_ids.end(), fast_bias.begin(), fast_bias.end());
+            std::sort(fast_ids.begin(), fast_ids.end());
+            fast_ids.erase(std::unique(fast_ids.begin(), fast_ids.end()), fast_ids.end());
+        }
+        cur.resize(fast_ids.size());
+        for (size_t i = 0; i < fast_ids.size(); i++) {
+            cur[i] = llama_token_data{fast_ids[i], logits[fast_ids[i]], 0.0f};
+        }
+        cur_p = { cur.data(), cur.size(), -1, false };
+        return true;
+    }
 };
 
 std::string common_params_sampling::print() const {
@@ -335,6 +420,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    std::vector<llama_token> fast_bias; // (local) see common_sampler::fast_k
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
 
@@ -347,6 +433,13 @@ struct common_sampler * common_sampler_init(
         if (!merged.empty()) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
         }
+        for (const auto & lb : merged) {
+            if (lb.token >= 0 && lb.token < llama_vocab_n_tokens(vocab)) {
+                fast_bias.push_back(lb.token);
+            }
+        }
+        std::sort(fast_bias.begin(), fast_bias.end());
+        fast_bias.erase(std::unique(fast_bias.begin(), fast_bias.end()), fast_bias.end());
     }
 
     if (params.mirostat == 0) {
@@ -451,6 +544,25 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
+    // (local) see common_sampler::fast_k: the samplers before top-k must do nothing
+    static const bool fast_topk = [] { const char * v = getenv("LLAMA_SAMPLER_FAST_TOPK"); return v != nullptr && atoi(v) != 0; }();
+    if (fast_topk && params.mirostat == 0 && params.top_k > 0) {
+        for (const auto & cnstr : params.samplers) {
+            if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
+                result->fast_k    = params.top_k;
+                result->fast_bias = fast_bias;
+                break;
+            }
+            const bool idle =
+                (cnstr == COMMON_SAMPLER_TYPE_PENALTIES   && (params.penalty_last_n == 0 || (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f))) ||
+                (cnstr == COMMON_SAMPLER_TYPE_DRY         && params.dry_multiplier == 0.0f) ||
+                (cnstr == COMMON_SAMPLER_TYPE_TOP_N_SIGMA && params.top_n_sigma <= 0.0f);
+            if (!idle) {
+                break;
+            }
+        }
+    }
+
     return result;
 }
 
@@ -533,6 +645,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .t_total_us = */ 0,
+        /* .fast_k     = */ gsmpl->fast_k,
+        /* .fast_bias  = */ gsmpl->fast_bias,
     };
 }
 
@@ -555,6 +670,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+    dst->fast_k     = src->fast_k;
+    dst->fast_bias  = src->fast_bias;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -624,7 +741,14 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // (local) see common_sampler::fast_k. Not when the grammar or a forcing reasoning budget read the whole vocabulary
+    const bool fast = gsmpl->fast_k > 0 &&
+        !(grammar_first && grammar_should_apply(gsmpl)) &&
+        (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING) &&
+        gsmpl->set_logits_fast(ctx, idx);
+    if (!fast) {
+        gsmpl->set_logits(ctx, idx);
+    }
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

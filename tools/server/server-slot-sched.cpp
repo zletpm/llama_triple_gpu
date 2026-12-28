@@ -29,7 +29,12 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // (local) LLAMA_SERVER_REUSE_WHOLE_SWA=1: a sliding-window state that starts at position 0 has never dropped a cell (the memory
+    // keeps all positions in [pos_min, pos_max]), so any prefix of it is exact. Without this a sequence shorter than the window
+    // (threshold 0) is never reused without a checkpoint.
+    static const bool reuse_whole_swa = [] { const char * v = getenv("LLAMA_SERVER_REUSE_WHOLE_SWA"); return v != nullptr && atoi(v) != 0; }();
+
+    if (pos_min < pos_min_thold || (reuse_whole_swa && n_swa > 0 && pos_min == 0)) {
         return res;
     }
 

@@ -148,6 +148,14 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    // (local) a priority decode (see llama_priority_begin) runs ahead of decodes that are queued on the devices: while this is
+    // set, new tokens take only empty cells and cells of their own sequences, never cells that another sequence left behind its
+    // attention window, since a queued decode of that sequence can still read them
+    virtual void set_reuse_own_only(bool /*value*/) {}
+
+    // (local) empty cells of a memory that takes cells back behind the attention window (UINT32_MAX: it does not, or unknown)
+    virtual uint32_t n_cells_free() const { return UINT32_MAX; }
+
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
     //

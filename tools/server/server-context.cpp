@@ -29,13 +29,27 @@
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
+#include <future>
 #include <set>
+#include <regex>
+#include <mutex>
+#include <cstring>
+#include <ctime>
+#include <map>
 #include <exception>
 #include <memory>
 #include <filesystem>
 #include <random>
 #include <utility>
 #include <fstream>
+
+// (local) LLAMA_SERVER_PHASE_TRACE=<file>: when each part of a step runs on the host, in ms on the clock of GGML_CUDA_TIMELINE
+static void srv_phase(const char * what, int64_t t0_us) {
+    static FILE * f = [] { const char * v = getenv("LLAMA_SERVER_PHASE_TRACE"); return v ? fopen(v, "w") : (FILE *) nullptr; }();
+    static int n = 0;
+    if (f) { fprintf(f, "P,%s,%.3f,%.3f\n", what, t0_us/1000.0, ggml_time_us()/1000.0); if ((++n & 63) == 0) { fflush(f); } }
+}
+struct srv_phase_scope { const char * what; int64_t t0; srv_phase_scope(const char * w) : what(w), t0(ggml_time_us()) {} ~srv_phase_scope() { srv_phase(what, t0); } };
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -291,6 +305,13 @@ struct server_slot {
     // multimodal
     mtmd_context * mctx = nullptr;
     mtmd::batch_ptr mbatch = nullptr;
+    // (local) LLAMA_SERVER_IMAGE_ASYNC / LLAMA_SERVER_IMAGE_PART: the image head works beside the model, the rows of an image go
+    // through the model in parts
+    mtmd::batch_ptr      enc_batch = nullptr; // filled by the encoding thread, read after enc_future is ready
+    std::future<int32_t> enc_future;
+    std::shared_ptr<std::vector<float>> img_rows; // rows of the image head from the cache, for the chunk at img_idx
+    size_t  img_idx = (size_t) -1;
+    int32_t img_off = 0;                      // rows of that chunk that are in the model already
 
     struct tts_ctx {
         mtmd_helper::gen_audio ctx;
@@ -473,6 +494,16 @@ struct server_slot {
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
+
+        // (local) the encoding thread reads the task: it ends before the task goes
+        if (enc_future.valid()) {
+            enc_future.wait();
+            enc_future = std::future<int32_t>();
+        }
+        enc_batch.reset();
+        img_rows.reset();
+        img_idx = (size_t) -1;
+        img_off = 0;
 
         spec_is_replay = false;
 
@@ -961,7 +992,9 @@ struct server_slot {
 
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
+static std::mutex image_encode_mtx; // (local) the image head encodes for one request at a time, also from the encoding threads
 static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+    std::lock_guard<std::mutex> image_encode_lock(image_encode_mtx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
@@ -988,13 +1021,114 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    const int64_t t_enc = ggml_time_us();
     res = mtmd_batch_encode(mbatch.get());
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
     }
+    // (local) where the time of an image goes: the image head here, its tokens through the model in process_mtmd_chunk()
+    SLT_INF(slot, "image timing: image head encoded %d chunk(s) from idx %zu in %.1f ms\n", n_added, idx, (ggml_time_us() - t_enc) / 1000.0);
 
     return 0;
+}
+
+// (local) LLAMA_SERVER_IMAGE_CACHE_MB=<n>: the output of the image head is kept in RAM (at most n MiB, the least recently used
+// entry goes first), under the SHA-256 of the image file, the number of its tokens and its place among the chunks of the same
+// file. An image that is read again (after a compaction, a restart of the conversation, in another conversation) is not
+// encoded again: its rows are the ones the image head gave the first time. 0 or unset = off.
+static size_t image_cache_max() {
+    static const size_t n = [] { const char * v = getenv("LLAMA_SERVER_IMAGE_CACHE_MB"); return v ? (size_t) std::max(0, atoi(v)) * 1024 * 1024 : (size_t) 0; }();
+    return n;
+}
+struct image_cache_entry { std::string key; std::shared_ptr<std::vector<float>> rows; };
+static std::mutex                    image_cache_mtx;
+static std::deque<image_cache_entry> image_cache_lru; // newest first
+static size_t                        image_cache_bytes = 0;
+
+static std::shared_ptr<std::vector<float>> image_cache_get(const std::string & key) {
+    std::lock_guard<std::mutex> lock(image_cache_mtx);
+    for (size_t i = 0; i < image_cache_lru.size(); i++) {
+        if (image_cache_lru[i].key == key) {
+            image_cache_entry e = std::move(image_cache_lru[i]);
+            image_cache_lru.erase(image_cache_lru.begin() + i);
+            image_cache_lru.push_front(std::move(e));
+            return image_cache_lru.front().rows;
+        }
+    }
+    return nullptr;
+}
+
+static void image_cache_put(const std::string & key, const float * rows, size_t n) {
+    const size_t bytes = n * sizeof(float);
+    if (bytes == 0 || bytes > image_cache_max()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(image_cache_mtx);
+    for (const auto & e : image_cache_lru) {
+        if (e.key == key) {
+            return;
+        }
+    }
+    image_cache_lru.push_front({ key, std::make_shared<std::vector<float>>(rows, rows + n) });
+    image_cache_bytes += bytes;
+    while (image_cache_bytes > image_cache_max() && image_cache_lru.size() > 1) {
+        image_cache_bytes -= image_cache_lru.back().rows->size() * sizeof(float);
+        image_cache_lru.pop_back();
+    }
+}
+
+// (local) LLAMA_SERVER_IMAGE_ASYNC=1: while other requests are served, the image head encodes on its own thread and the request
+// with the image waits for it; the others go on. LLAMA_SERVER_IMAGE_PART=<n>: while other requests are served, the rows of an
+// image go through the model n at a time, one part per round. Alone, a request reads its images as before.
+static bool image_async() {
+    static const bool on = [] { const char * v = getenv("LLAMA_SERVER_IMAGE_ASYNC"); return v && atoi(v) != 0; }();
+    return on;
+}
+static int32_t image_part() {
+    static const int32_t n = [] { const char * v = getenv("LLAMA_SERVER_IMAGE_PART"); return v ? std::max(0, atoi(v)) : 0; }();
+    return n;
+}
+struct image_cb_data { common_speculative * spec; llama_context * ctx; };
+// the rows that went through the model are shown to the draft model (as process_mtmd_chunk() does)
+static int32_t image_rows_to_draft(const mtmd_helper_embd_batch * b, void * user_data) {
+    const auto * data = static_cast<image_cb_data *>(user_data);
+    common_batch batch(data->ctx);
+    for (int32_t i = 0; i < b->n_tokens; ++i) {
+        llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
+        for (int32_t j = 0; j < b->n_pos; ++j) {
+            pos[j] = b->pos[j * b->n_tokens + i];
+        }
+        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
+    }
+    return common_speculative_process(data->spec, batch) ? 0 : 1;
+}
+
+// the key of the media chunk at idx, "" when the cache is off or the chunk has no id
+static std::string image_cache_key(const server_slot & slot, size_t idx) {
+    if (image_cache_max() == 0) {
+        return "";
+    }
+    const auto & input_tokens = slot.task->tokens;
+    const auto & chunk = input_tokens.find_chunk(idx);
+    const char * id = mtmd_input_chunk_get_id(chunk.get());
+    if (id == nullptr || id[0] == 0) {
+        return "";
+    }
+    int ordinal = 0; // chunks of the same file before this one (slices of one image share its id)
+    for (size_t i = 0; i < idx;) {
+        if (input_tokens[i] != LLAMA_TOKEN_NULL) {
+            i++;
+            continue;
+        }
+        const auto & c = input_tokens.find_chunk(i);
+        const char * cid = mtmd_input_chunk_get_id(c.get());
+        if (cid != nullptr && strcmp(cid, id) == 0) {
+            ordinal++;
+        }
+        i += std::max<size_t>(1, mtmd_input_chunk_get_n_tokens(c.get()));
+    }
+    return std::string(id) + ":" + std::to_string(mtmd_input_chunk_get_n_tokens(chunk.get())) + ":" + std::to_string(ordinal);
 }
 
 // returns 0 on success
@@ -1008,10 +1142,22 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
     int32_t res = 0;
+    const std::string cache_key = image_cache_key(slot, idx);
+    const size_t n_floats = (size_t) mtmd_input_chunk_get_n_tokens(chunk.get()) * (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
 
     auto try_decode = [&]() -> int32_t {
-        if (mbatch) {
-            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+        {
+            float * embd = nullptr;
+            const std::shared_ptr<std::vector<float>> cached = cache_key.empty() ? nullptr : image_cache_get(cache_key);
+            if (cached && cached->size() == n_floats) {
+                embd = cached->data();
+                SLT_INF(slot, "image cache: the image head result of idx %zu comes from RAM (%zu MiB in the cache)\n", idx, image_cache_bytes / (1024 * 1024));
+            } else if (mbatch) {
+                embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+                if (embd && !cache_key.empty()) {
+                    image_cache_put(cache_key, embd, n_floats);
+                }
+            }
             if (embd) {
                 struct cb_data_t {
                     common_speculative * spec;
@@ -1034,6 +1180,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                 };
 
                 llama_pos new_n_past; // unused for now
+                const int64_t t_dec = ggml_time_us();
                 res = mtmd_helper_decode_image_chunk(
                     mctx,
                     slot.ctx_tgt,
@@ -1051,6 +1198,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                     return -1;
                 }
                 n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
+                SLT_INF(slot, "image timing: %zu image tokens of idx %zu through the model in %.1f ms\n", n_tokens_out, idx, (ggml_time_us() - t_dec) / 1000.0);
                 return 0; // success
             }
         }
@@ -1222,7 +1370,38 @@ private:
     // flight, a step is answered as soon as it is done and its slots take the next requests, so the devices do not stand still
     // between two batches. Any other request switches back to the usual way.
     struct lane_item  { server_slot * slot; int id_task; int32_t row; };
-    struct lane_batch { int32_t lane; std::vector<lane_item> items; };
+    struct lane_batch { int32_t lane; std::vector<lane_item> items; std::vector<std::pair<int, int>> users; uint64_t kv_epoch = 0; }; // users: slot, task of every slot with tokens in the step
+    // (local) LLAMA_SERVER_LANES_PRIORITY=1 (with LLAMA_SERVER_LANES_MIXED=1): a step that only writes text does not wait behind the
+    // queued steps on the devices, see llama_priority_begin. LLAMA_SERVER_LANES_PRIORITY_TOKENS: largest such step (default 8)
+    const bool lanes_priority = [] { const char * v = getenv("LLAMA_SERVER_LANES_PRIORITY"); return v && atoi(v) != 0; }();
+    const int32_t lanes_priority_tokens = [] { const char * v = getenv("LLAMA_SERVER_LANES_PRIORITY_TOKENS"); return v ? std::max(1, atoi(v)) : 8; }();
+    uint64_t n_kv_epoch = 0;       // counts the times cells of running or idle slots were freed to make room
+    uint64_t n_priority_steps = 0;
+    // the first n tokens of the batch can be a priority step: they only write, and the cells they get cannot be cells that a
+    // queued step in flight still writes (its slots still run the same request, no cells were freed to make room since)
+    bool priority_ok(int32_t n) const {
+        if (!lanes_priority || n <= 0 || n > lanes_priority_tokens || batch.has_embd()) {
+            return false;
+        }
+        for (int32_t i = 0; i < n; i++) {
+            const auto & t = batch.tokens[i];
+            if (t.is_prompt || t.token == LLAMA_TOKEN_NULL || slots[t.id_slot].state != SLOT_STATE_GENERATING) {
+                return false;
+            }
+        }
+        for (const auto & lb : lanes_pending) {
+            if (lb.kv_epoch != n_kv_epoch) {
+                return false;
+            }
+            for (const auto & u : lb.users) {
+                const server_slot & slot = slots[u.first];
+                if (!slot.task || slot.task->id != u.second) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     std::deque<lane_batch> lanes_pending;
     const int32_t n_lanes = [] { const char * v = getenv("LLAMA_SERVER_LANES"); return v ? std::max(0, std::min(8, atoi(v))) : 0; }();
     int32_t lane_next  = 0;
@@ -1691,6 +1870,14 @@ private:
             };
             share_prompt_exact = is_exact(ctx_tgt_seq_rm_type) || (ctx_dft && is_exact(ctx_dft_seq_rm_type));
 
+            // (local) LLAMA_SERVER_SHARE_SWA=1: prompt sharing also with a sliding window that keeps only the window (no --swa-full).
+            // The copy is made at the end of the shared tokens only: the window of the giving slot is whole at that moment.
+            // The memory takes a shared cell back once it is behind the window of all of its sequences (llama_kv_cache::find_slot)
+            static const bool share_swa = [] { const char * v = getenv("LLAMA_SERVER_SHARE_SWA"); return v != nullptr && atoi(v) != 0; }();
+            if (n_swa > 0 && share_swa) {
+                share_prompt_exact = true;
+            }
+
             // TODO: test the memory with a bounded rollback (RS), then enable it
             const auto is_supported = [](common_context_seq_rm_type type) {
                 return type == COMMON_CONTEXT_SEQ_RM_TYPE_PART || type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -1705,7 +1892,7 @@ private:
                 reason = "not compatible with --context-shift";
             } else if (params_base.n_cache_reuse > 0) {
                 reason = "not compatible with --cache-reuse";
-            } else if (n_swa > 0) {
+            } else if (n_swa > 0 && !share_swa) {
                 // TODO: the SWA cache reuses a cell only if it has 1 sequence, so the shared cells fill it up
                 reason = "not supported with a sliding window, it needs --swa-full";
             } else if (!is_supported(ctx_tgt_seq_rm_type)) {
@@ -2216,6 +2403,7 @@ private:
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
                 slot.prompt_clear();
+                n_kv_epoch++; // (local) see priority_ok
 
                 res = true;
 
@@ -2721,6 +2909,7 @@ private:
         res->id_slot = slot.id;
 
         res->index = slot.task->index;
+
 
         // keep copy of last generated text for debugging purposes
         if (slots_debug) {
@@ -3977,7 +4166,21 @@ private:
                     int32_t n_batch = llama_n_batch(ctx_tgt);
                     batch.render(0, n_other);
                     decode_async = true;
-                    submitted = decode(n_batch, 0);
+                    const bool prio = priority_ok(n_other) && llama_priority_begin(ctx_tgt);
+                    try {
+                        submitted = decode(n_batch, 0);
+                    } catch (...) {
+                        if (prio) {
+                            llama_priority_end(ctx_tgt);
+                        }
+                        throw;
+                    }
+                    if (prio) {
+                        llama_priority_end(ctx_tgt);
+                        if (submitted && n_priority_steps++ == 0) {
+                            SRV_INF("%s", "priority steps: a writing step is computed beside the queued steps\n");
+                        }
+                    }
                     decode_async = false;
                 }
 
@@ -3991,7 +4194,18 @@ private:
                     // LLAMA_SERVER_LANES_PER_ROUND=<n>: lane steps queued per round of the other requests (default 1): more is
                     // faster for the lane requests and slower for the others
                     static const int lanes_per_round = [] { const char * v = getenv("LLAMA_SERVER_LANES_PER_ROUND"); return v ? std::max(1, std::min(8, atoi(v))) : 1; }();
+                    srv_phase_scope ph_lane("lane");
                     for (int k = 0; k < (submitted ? lanes_per_round : 1); k++) {
+                        // (local) with priority steps the round that writes does not wait for a queued step: the steps that
+                        // are done are answered, a new one is queued only while there is room in the pipeline
+                        if (lanes_priority && submitted) {
+                            while (!lanes_pending.empty() && llama_output_lane_done(ctx_tgt, lanes_pending.front().lane)) {
+                                lane_finish();
+                            }
+                            if ((int32_t) lanes_pending.size() >= n_lanes - 1) {
+                                break;
+                            }
+                        }
                         lane_filter = 1;
                         lane_mode   = true;
                         pre_decode();
@@ -4009,6 +4223,7 @@ private:
 
                     if (submitted) {
                         queue_tasks.yield_to_queue([&]() {
+                            srv_phase_scope ph("wait");
                             llama_output_wait(ctx_tgt);
                         });
                         llama_set_synchronize_skip(ctx_tgt, true);
@@ -4274,6 +4489,16 @@ private:
         }
         GGML_ASSERT(in_order);
 
+        lb.kv_epoch = n_kv_epoch;
+        for (int32_t i = 0; i < batch.size(); i++) {
+            const server_slot & slot = slots[batch.tokens[i].id_slot];
+            if (lb.users.empty() || lb.users.back().first != slot.id) {
+                const std::pair<int, int> u = { slot.id, slot.task ? slot.task->id : -1 };
+                if (std::find(lb.users.begin(), lb.users.end(), u) == lb.users.end()) {
+                    lb.users.push_back(u);
+                }
+            }
+        }
         int32_t row = 0;
         for (int32_t i = 0; i < batch.size(); i++) {
             if (slots[batch.tokens[i].id_slot].spec && lane_task(slots[batch.tokens[i].id_slot])) { slots[batch.tokens[i].id_slot].lane_dirty = true; } // lane requests on slots that draft; a long prompt read here goes on the usual way
@@ -4437,6 +4662,7 @@ private:
     }
 
     void pre_decode() {
+        srv_phase_scope ph_pre("pre");
         start_waiting_slots();
         // the recomputed tokens of a paused request are decoded by now, it goes on where it was
         iterate(slots, [&](server_slot & slot) {
@@ -4610,10 +4836,12 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                srv_phase_scope ph("draft");
                 common_speculative_draft(spec.get());
             });
         }
 
+        const int64_t t_ph_ckpt = ggml_time_us();
         // make checkpoints if needed
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
@@ -4662,6 +4890,7 @@ private:
             }
         });
 
+        srv_phase("ckpt", t_ph_ckpt);
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
@@ -4669,6 +4898,13 @@ private:
 
         // process in chunks of params.n_batch
         int32_t n_batch  = lane_mode ? llama_n_ubatch(ctx_tgt) : llama_n_batch(ctx_tgt);
+        // (local) LLAMA_SERVER_LANES_MIXED_TOKENS=<n>: tokens of a queued step while other requests write (default: one ubatch).
+        // A request that writes waits behind the queued step on every device: a small step fits between two writing steps,
+        // a large one makes the writer wait (a step of 512 tokens takes about 60 ms a device, 2026-12-27)
+        static const int32_t lanes_mixed_tokens = [] { const char * v = getenv("LLAMA_SERVER_LANES_MIXED_TOKENS"); return v ? std::max(0, atoi(v)) : 0; }();
+        if (lane_mode && lane_filter == 1 && lanes_mixed_tokens > 0) {
+            n_batch = std::min(n_batch, std::max(16, lanes_mixed_tokens));
+        }
         // (local) LLAMA_SERVER_MIX_BATCH=<n>: while a request writes text, at most n prompt tokens of other requests are read per
         // round, so the writer does not wait for a whole batch (-b) between two tokens. 0 = off
         static const int32_t mix_batch = [] { const char * v = getenv("LLAMA_SERVER_MIX_BATCH"); return v ? std::max(0, atoi(v)) : 0; }();
@@ -5074,7 +5310,8 @@ private:
                     slot.print_timings_pp();
 
                     // truncate any tokens that are beyond n_past for this slot
-                    const llama_pos p0 = slot.prompt.tokens.pos_next();
+                    // (local) the rows of an image that is read in parts stay: they are in the model, not yet in the prompt tokens
+                    const llama_pos p0 = slot.prompt.tokens.pos_next() + (slot.img_off > 0 && slot.img_idx == (size_t) slot.prompt.n_tokens() ? slot.img_off : 0);
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
@@ -5121,6 +5358,12 @@ private:
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
 
+                    // (local) LLAMA_SERVER_CKPT_SKIP_ONE_TOKEN=1: no checkpoints for requests that write one token (the batch filter)
+                    {
+                        static const bool skip_one = [] { const char * v = getenv("LLAMA_SERVER_CKPT_SKIP_ONE_TOKEN"); return v != nullptr && atoi(v) != 0; }();
+                        do_checkpoint = do_checkpoint && !(skip_one && slot.task->params.n_predict == 1);
+                    }
+
                     // make a checkpoint of the parts of the memory that cannot be rolled back.
                     // checkpoints are created only if:
                     // - the model does not support partial sequence removal
@@ -5149,6 +5392,124 @@ private:
                             cur_token_idx == slot.n_tokens_split
                         ) {
                             break;
+                        }
+
+                        // (local) an image beside other requests: the image head on its own thread, the rows in parts
+                        {
+                            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+                            bool others = false; // requests that go on while this one waits (one that waits for its own image does not)
+                            for (const auto & s : slots) {
+                                others = others || (&s != &slot && s.is_processing() && !s.enc_future.valid());
+                            }
+                            const bool by_parts = (image_async() || image_part() > 0) && (others || slot.img_off > 0 || slot.enc_future.valid()) &&
+                                mtmd_helper_image_chunk_can_split(slot.mctx, ctx_tgt, chunk.get());
+                            if (by_parts) {
+                                const int32_t n_chunk  = (int32_t) mtmd_input_chunk_get_n_tokens(chunk.get());
+                                const size_t  n_floats = (size_t) n_chunk * (size_t) llama_model_n_embd_inp(llama_get_model(ctx_tgt));
+                                const std::string key  = image_cache_key(slot, cur_token_idx);
+                                auto fail = [&](const char * what) {
+                                    SLT_ERR(slot, "failed to process mtmd chunk: %s\n", what);
+                                    send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                                    slot.release();
+                                };
+                                if (slot.img_idx != (size_t) cur_token_idx) {
+                                    slot.img_rows.reset();
+                                    slot.img_idx = (size_t) cur_token_idx;
+                                    slot.img_off = 0;
+                                }
+                                // the rows of the parts that were decoded must still be in the model, otherwise the image starts again
+                                // (a request whose cells are freed to make room starts it again too: see SLOT_STATE_PREEMPTED)
+                                if (slot.img_off > 0 && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) != slot.prompt.tokens.pos_next() + slot.img_off - 1) {
+                                    SLT_WRN(slot, "image in parts: %d rows of idx %d are not in the model any more, the image starts again\n", slot.img_off, (int) cur_token_idx);
+                                    slot.img_off = 0;
+                                    slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                                }
+
+                                // 1. the rows of the image head: from the cache, from the batch of this request, or encoded now
+                                float * embd = nullptr;
+                                if (!slot.img_rows && !key.empty()) {
+                                    auto cached = image_cache_get(key);
+                                    if (cached && cached->size() == n_floats) {
+                                        slot.img_rows = cached;
+                                        SLT_INF(slot, "image cache: the image head result of idx %d comes from RAM (%zu MiB in the cache)\n", (int) cur_token_idx, image_cache_bytes / (1024 * 1024));
+                                    }
+                                }
+                                if (slot.img_rows) {
+                                    embd = slot.img_rows->data();
+                                } else {
+                                    if (slot.enc_future.valid()) {
+                                        if (others && slot.enc_future.wait_for(std::chrono::milliseconds(2)) != std::future_status::ready) {
+                                            has_mtmd = true; // no checkpoint in this round
+                                            break;           // the others go on, this request looks again in the next round
+                                        }
+                                        const int32_t res_enc = slot.enc_future.get();
+                                        slot.enc_future = std::future<int32_t>();
+                                        if (res_enc != 0) {
+                                            fail("the image head");
+                                            return;
+                                        }
+                                        slot.mbatch = std::move(slot.enc_batch);
+                                    }
+                                    embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                                    if (!embd && image_async() && others) {
+                                        server_slot * ps = &slot;
+                                        const size_t idx_enc = (size_t) cur_token_idx;
+                                        slot.enc_batch.reset();
+                                        slot.enc_future = std::async(std::launch::async, [ps, idx_enc] {
+                                            return (int32_t) encode_mtmd_chunk(*ps, ps->enc_batch, idx_enc);
+                                        });
+                                        has_mtmd = true;
+                                        break;
+                                    }
+                                    if (!embd) {
+                                        int32_t res_enc = 0;
+                                        queue_tasks.yield_to_queue([&]() {
+                                            res_enc = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                                        });
+                                        embd = res_enc == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                                        if (!embd) {
+                                            fail("the image head");
+                                            return;
+                                        }
+                                    }
+                                    if (!key.empty()) {
+                                        image_cache_put(key, embd, n_floats);
+                                    }
+                                }
+
+                                // 2. one part of the rows through the model (all that is left when no other request is served)
+                                const int32_t n_left = n_chunk - slot.img_off;
+                                const int32_t n_part = (others && image_part() > 0) ? std::min(n_left, image_part()) : n_left;
+                                metrics_pre_decode();
+                                int32_t res_dec = 0;
+                                image_cb_data cb_data = { slot.spec, ctx_tgt };
+                                const int64_t t_dec = ggml_time_us();
+                                queue_tasks.yield_to_queue([&]() {
+                                    res_dec = mtmd_helper_decode_image_chunk_part(slot.mctx, ctx_tgt, chunk.get(), embd, slot.prompt.tokens.pos_next(), slot.id,
+                                                                                  slot.img_off, n_part, image_rows_to_draft, &cb_data);
+                                });
+                                if (res_dec != 0) {
+                                    fail("its rows in the model");
+                                    return;
+                                }
+                                metrics_queue_prompt(n_part);
+                                slot.stats.n_prompt_processed += n_part;
+                                slot.stats.update_prompt_last();
+                                slot.img_off += n_part;
+                                has_mtmd = true;
+                                if (slot.img_off < n_chunk) {
+                                    break; // the next part in the next round
+                                }
+                                SLT_INF(slot, "image timing: %d image tokens of idx %d through the model, the last part of %d in %.1f ms\n", n_chunk, (int) cur_token_idx, n_part, (ggml_time_us() - t_dec) / 1000.0);
+                                slot.prompt.tokens.push_back_placeholder(chunk.get());
+                                slot.img_rows.reset();
+                                slot.img_idx = (size_t) -1;
+                                slot.img_off = 0;
+                                if (others) {
+                                    break; // one image step a round while others are served
+                                }
+                                continue;
+                            }
                         }
 
                         // process the mtmd chunk
@@ -5188,6 +5549,11 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+
+                    // (local) LLAMA_SERVER_CKPT_SHORT_TAIL=<n>: when at most n tokens of the prompt are left, they are read as one batch
+                    // with one checkpoint at its start, instead of up to 3 batches with a checkpoint each a few tokens apart
+                    static const int32_t ckpt_short_tail = [] { const char * v = getenv("LLAMA_SERVER_CKPT_SHORT_TAIL"); return v ? std::max(0, atoi(v)) : 0; }();
+                    const bool short_tail = ckpt_short_tail > 0 && slot.task->n_tokens() - slot.prompt.n_tokens() <= ckpt_short_tail;
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_fill_max) {
@@ -5232,7 +5598,7 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && !short_tail && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -5246,7 +5612,7 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        if (do_checkpoint && !short_tail) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -5459,6 +5825,10 @@ private:
         // prompt_clear() ends the sharing, the recompute fills cells of its own
         victim->prompt_clear();
         victim->state         = SLOT_STATE_PREEMPTED;
+        victim->img_rows.reset(); // (local) the rows of an image that was read in parts are gone with the cells
+        victim->img_idx = (size_t) -1;
+        victim->img_off = 0;
+        n_kv_epoch++; // (local) see priority_ok
         victim->preempt_epoch = n_slot_release;
 
         return true;
@@ -5472,6 +5842,12 @@ private:
         metrics_pre_decode();
 
         if (batch.size() == 0) {
+            // (local) a request that waits for the image head, or reads an image in parts, adds nothing to the batch: that is no error
+            for (const auto & s : slots) {
+                if (s.enc_future.valid() || s.img_off > 0) {
+                    return true;
+                }
+            }
             SRV_WRN("%s", "no tokens to decode\n");
 
             if (++n_empty_consecutive > 3) {
@@ -5527,6 +5903,7 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            srv_phase_scope ph("tgt");
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output && !lane_mode && !decode_async) {
                 llama_synchronize(ctx_tgt);
@@ -5620,6 +5997,7 @@ private:
         if (spec && !lane_mode && !decode_skip_spec) { // lane requests write one token and never draft
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                srv_phase_scope ph("inject");
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
@@ -5659,6 +6037,7 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        srv_phase_scope ph_post("post");
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -5795,6 +6174,7 @@ private:
 
             // verify and try to accept the draft
             {
+                const int64_t t_ph_acc = ggml_time_us();
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
@@ -5818,6 +6198,7 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
 
+                srv_phase("accept", t_ph_acc);
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
@@ -6181,6 +6562,7 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
 //
 // server_routes
 //
+
 
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,

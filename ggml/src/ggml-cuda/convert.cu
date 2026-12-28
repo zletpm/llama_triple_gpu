@@ -312,6 +312,45 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
     }
 }
 
+#define CUDA_Q5_1_ROWS_NE_PART 512
+
+// rows of k elements, block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries)
+// one thread converts two elements, to the same values as dequantize_block<QK5_1, QR5_1, dequantize_q5_1, half>
+static __global__ void dequantize_block_q5_1_f16_rows(const void * __restrict__ vx, half * __restrict__ y, const int64_t k,
+        const int32_t * __restrict__ rows, const int64_t n_rows) {
+    const int64_t i01 = (int64_t) blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
+
+    if (i01 < 0) {
+        return; // padding
+    }
+
+    // first element of this thread's q5_1 block, in the row
+    const int64_t i0 = int64_t(CUDA_Q5_1_ROWS_NE_PART)*blockIdx.y + QK5_1*(threadIdx.x/(QK5_1/2));
+    if (i0 >= k) {
+        return;
+    }
+    const int iqs = threadIdx.x % (QK5_1/2);
+
+    float2 v;
+    dequantize_q5_1(vx, (i01*k + i0)/QK5_1, iqs, v);
+
+    half * yb = y + i01*k + i0 + iqs;
+    yb[0]       = ggml_cuda_cast<half>(v.x);
+    yb[QK5_1/2] = ggml_cuda_cast<half>(v.y);
+}
+
+// for ne01 contiguous rows of ne00 elements, converts only the rows in rows[0..n_rows) and row 0
+static void dequantize_block_q5_1_f16_rows_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    const int64_t nparts = (ne00 + CUDA_Q5_1_ROWS_NE_PART - 1) / CUDA_Q5_1_ROWS_NE_PART;
+    if (n_rows + 1 >= ne01 || nparts > 65535 || ne00 % QK5_1 != 0) {
+        dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>(vx, y, ne00*ne01, stream);
+        return;
+    }
+    const dim3 num_blocks(n_rows + 1, nparts, 1);
+    dequantize_block_q5_1_f16_rows<<<num_blocks, CUDA_Q5_1_ROWS_NE_PART/2, 0, stream>>>(vx, y, ne00, rows, n_rows);
+}
+
 template<typename dst_t>
 static void dequantize_row_q2_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
@@ -725,6 +764,9 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
+    }
+    if (type == GGML_TYPE_Q5_1) {
+        return dequantize_block_q5_1_f16_rows_cuda;
     }
     return nullptr;
 }

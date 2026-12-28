@@ -119,6 +119,27 @@ static __global__ void flash_attn_ext_vec(
 
     const half * maskh  = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
 
+    // Range mask (s31 == 0): the mask data is I32 [4, n_batch] per slice, query j attends to the mask columns r[0] <= c < r[1].
+    const bool mask_range = !bias_indexed && mask && s31 == 0;
+    int range_lo[ncols];
+    int range_hi[ncols];
+    int range_lo2[ncols];
+    int range_hi2[ncols];
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        range_lo[j]  = 0;
+        range_hi[j]  = 0;
+        range_lo2[j] = 0;
+        range_hi2[j] = 0;
+        if (mask_range && (ncols == 1 || ic0 + j < int(ne01.z))) {
+            const int32_t * r = (const int32_t *) maskh + 4*(ic0 + j);
+            range_lo[j]  = r[0];
+            range_hi[j]  = r[1];
+            range_lo2[j] = r[2];
+            range_hi2[j] = r[3];
+        }
+    }
+
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
     static_assert(D % (2*WARP_SIZE) == 0, "D not divisible by 2*WARP_SIZE == 64.");
@@ -311,7 +332,12 @@ static __global__ void flash_attn_ext_vec(
 
                 if constexpr (!bias_indexed) {
                     if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                        if (mask_range) {
+                            const int c = k_VKQ_0 + i_KQ;
+                            sum += (c >= range_lo[j] && c < range_hi[j]) || (c >= range_lo2[j] && c < range_hi2[j]) ? 0.0f : -INFINITY;
+                        } else {
+                            sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                        }
                     }
 
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);

@@ -1174,12 +1174,23 @@ extern "C" {
     LLAMA_API void          llama_output_lane_begin (struct llama_context * ctx, int32_t lane);
     LLAMA_API bool          llama_output_lane_end   (struct llama_context * ctx, int32_t lane);
     LLAMA_API const float * llama_output_lane_logits(struct llama_context * ctx, int32_t lane);
+    // (local) true if llama_output_lane_logits would not wait (or if the backend cannot tell)
+    LLAMA_API bool          llama_output_lane_done  (struct llama_context * ctx, int32_t lane);
 
     // (local) a decode that is not waited for at once: _mark after the decode, later _wait waits for that decode only, not for
     // the decodes queued after it (lanes). While skip is set, the getters do not synchronize the whole context.
     LLAMA_API void llama_output_mark(struct llama_context * ctx);
     LLAMA_API void llama_output_wait(struct llama_context * ctx);
     LLAMA_API void llama_set_synchronize_skip(struct llama_context * ctx, bool skip);
+
+    // (local) priority steps. Between _begin (true) and _end the decodes of the context are computed by a second set of backends
+    // with their own device queues and compute buffers: they do not wait behind the decodes that are still in flight on the usual
+    // backends (lanes). The caller makes sure that such a decode and the decodes in flight do not use the same KV cells:
+    // every earlier decode of its sequences is done, and no cell of a decode in flight was freed. A _mark between _begin and
+    // _end belongs to the priority decode, the next _wait waits for it. _begin returns false if the context cannot do it now
+    // (then nothing changed and _end must not be called).
+    LLAMA_API bool llama_priority_begin(struct llama_context * ctx);
+    LLAMA_API void llama_priority_end(struct llama_context * ctx);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,

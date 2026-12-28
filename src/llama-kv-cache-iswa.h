@@ -65,6 +65,9 @@ public:
 
     bool get_can_shift() const override;
 
+    void set_reuse_own_only(bool value) override; // (local) see llama_memory_i
+    uint32_t n_cells_free() const override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;

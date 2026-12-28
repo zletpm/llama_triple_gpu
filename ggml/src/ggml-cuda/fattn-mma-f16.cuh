@@ -424,6 +424,43 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
         const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    // Range mask (stride_mask == 0): mask_h points to the I32 [4, n_batch] ranges of the slice, query j attends to the
+    // mask columns r[0] <= c < r[1]. The tile gets the values a dense mask would have, nothing else changes.
+    if (!use_sparse && stride_mask == 0) {
+        const int32_t * const __restrict__ range = (const int32_t *) mask_h;
+#pragma unroll
+        for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
+            const int j_sram = j1 + threadIdx.y;
+
+            if (j1 + nwarps > ncols1 && j_sram >= ncols1) {
+                break;
+            }
+
+            const int j_vram = fastmodulo(j0 + j_sram, ne01);
+            const int lo  = range[4*j_vram + 0];
+            const int hi  = range[4*j_vram + 1];
+            const int lo2 = range[4*j_vram + 2];
+            const int hi2 = range[4*j_vram + 3];
+
+#pragma unroll
+            for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
+                const int i = i0 + threadIdx.x;
+                if (i < nbatch_fa) {
+                    const int c = k_VKQ_0 + i;
+                    half val = (c >= lo && c < hi) || (c >= lo2 && c < hi2) ? half(0.0f) : half(-INFINITY);
+                    if constexpr (oob_check) {
+                        if (i >= i_sup) {
+                            val = half(0.0f);
+                        }
+                    }
+                    tile_mask[j_sram*(nbatch_fa + 8) + i] = val;
+                }
+            }
+        }
+        return;
+    }
+
     if constexpr (use_cp_async) {
         static_assert(nbatch_fa <= 8*warp_size && nbatch_fa % 8 == 0, "bad nbatch_fa");
         static_assert(!oob_check, "OOB check incompatible with cp_async");
@@ -1902,6 +1939,10 @@ static __global__ void flash_attn_ext_f16(
     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
 
+    // quantized K/V rows are addressed in blocks: only the multi-stage kernel loads whole rows
+    static_assert((type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) ||
+        (!use_sparse && !V_is_K_view && ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1), "quantized K/V needs the multi-stage kernel");
+
     const float2 * GGML_CUDA_RESTRICT Q              = Q_ptr;
     const T_K    * GGML_CUDA_RESTRICT K              = (const T_K *) K_ptr;
     const T_V    * GGML_CUDA_RESTRICT V              = (const T_V *) V_ptr;
@@ -2167,7 +2208,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
 #if !defined(GGML_USE_MUSA)
-        if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
+        if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2) && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
             if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
                 constexpr bool use_sparse_kernel = true;
                 fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse_kernel, type_K, type_V>;
@@ -2214,7 +2255,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, std::is_same_v<T_K, half2>, std::is_same_v<T_V, half2>, true, use_sparse, warp_size_host, async_kv_preload);
 }
 
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
@@ -2241,6 +2282,16 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     extern DECL_FATTN_MMA_F16_CASE(DKQ, DV, (ncols)/ 4,  4, type_K, type_V); \
     extern DECL_FATTN_MMA_F16_CASE(DKQ, DV, (ncols)/ 8,  8, type_K, type_V); \
     extern DECL_FATTN_MMA_F16_CASE(DKQ, DV, (ncols)/16, 16, type_K, type_V); \
+
+// K/V rows dequantized by the kernel (GGML_CUDA_FATTN_MMA_DIRECT)
+#define DECL_FATTN_MMA_F16_CASES_DIRECT(type_KV)                          \
+    extern DECL_FATTN_MMA_F16_CASE(128, 128, 1, 8, type_KV, type_KV);     \
+    extern DECL_FATTN_MMA_F16_CASE(128, 128, 2, 8, type_KV, type_KV);     \
+    extern DECL_FATTN_MMA_F16_CASE(128, 128, 4, 8, type_KV, type_KV);     \
+    extern DECL_FATTN_MMA_F16_CASE(128, 128, 8, 8, type_KV, type_KV);     \
+
+DECL_FATTN_MMA_F16_CASES_DIRECT(GGML_TYPE_Q5_1)
+DECL_FATTN_MMA_F16_CASES_DIRECT(GGML_TYPE_Q8_0)
 
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 40,  40,   8, GGML_TYPE_F16, GGML_TYPE_F16)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 64,  64,   8, GGML_TYPE_F16, GGML_TYPE_F16)

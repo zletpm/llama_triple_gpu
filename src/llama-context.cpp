@@ -406,6 +406,7 @@ llama_context::llama_context(
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
+        cparams.mask_range    = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
@@ -677,6 +678,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    priority_drop(true); // (local) see llama_priority_begin
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -784,6 +786,21 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                     kv_rows_active = true;
                 }
             }
+        }
+
+        // opt-in: no KQ mask table, two row ranges per token (the table is [n_kv_rows, n_batch] per mask and per input copy of each device)
+        // only for the graphs checked so far: the mask must go to the attention as it is
+        if (getenv("LLAMA_MASK_RANGE")) {
+            const auto & hp = model.hparams;
+
+            const bool swa_ok = hp.swa_type == LLAMA_SWA_TYPE_NONE || hp.swa_type == LLAMA_SWA_TYPE_STANDARD || hp.swa_type == LLAMA_SWA_TYPE_CHUNKED;
+
+            if (cparams.fused_kv_rows && cparams.kv_unified && kv_rows_active && swa_ok && !hp.use_alibi && model.arch == LLM_ARCH_MUSE_GLIMMER) {
+                cparams.mask_range = true;
+                resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.mask_range);
+            }
+
+            LLAMA_LOG_WARN("%s: LLAMA_MASK_RANGE set, range attention masks %s\n", func, cparams.mask_range ? "enabled" : "not used (model, cache layout or device not supported)");
         }
         cparams.auto_fkvr = false;
     }
@@ -1012,6 +1029,8 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+    graph_alt_drop(true); // (local) the scheduler can be replaced below, see sched_alt
+    priority_drop(false); // (local) its graphs were made with the old parameters
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1312,10 +1331,14 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+        graph_alt_drop(false); // (local) see sched_alt
         for (auto & res : gf_res_prev) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        if (!prio_active) {
+            priority_drop(false); // (local) see llama_priority_begin
+        }
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -1836,6 +1859,12 @@ void llama_context::layer_inp_dev_alloc() {
     buf_layer_inp_dev.reset();
     ctx_layer_inp_dev.reset();
 
+    // (local) LLAMA_LAYER_INP_HOST=1: keep the host copies even if the device buffer fits
+    if (cparams.embeddings_layer_inp_dev && getenv("LLAMA_LAYER_INP_HOST")) {
+        LLAMA_LOG_WARN("%s: LLAMA_LAYER_INP_HOST set, using host copies\n", __func__);
+        cparams.embeddings_layer_inp_dev = false;
+    }
+
     if (!cparams.embeddings_layer_inp_dev) {
         return;
     }
@@ -2159,6 +2188,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     auto * res = get_gf_res_prev();
+
+    // (local) LLAMA_GRAPH_REUSE_MAX_TOKENS=<n>: reuse the previous graph only for steps of at most n tokens. A reused graph keeps its
+    // input copy, so the next step waits for the previous one: good for writing token by token, bad for a pipeline of large steps.
+    static const int64_t graph_reuse_max_tokens = [] { const char * v = getenv("LLAMA_GRAPH_REUSE_MAX_TOKENS"); return v ? atoll(v) : INT64_MAX; }();
+    const bool graph_small = !graph_reuse_disable && (int64_t) ubatch.n_tokens <= graph_reuse_max_tokens;
+
+    // (local) LLAMA_GRAPH_REUSE_ALT=1, see sched_alt: when the graph in use cannot be reused, a small graph tries the other
+    // scheduler (and if that one does not fit either, it is the one used less recently and is built again); a large graph
+    // goes back to the first scheduler
+    static const bool graph_reuse_alt = [] { const char * v = getenv("LLAMA_GRAPH_REUSE_ALT"); return v != nullptr && atoi(v) != 0; }();
+    if (graph_reuse_alt && model.arch == LLM_ARCH_DFLASH && !graph_reuse_disable) {
+        const bool reusable = graph_small && gf_res_prev_active == res && res->can_reuse(graph_params(res, ubatch, mctx, gtype)) && ggml_backend_sched_can_reuse(sched.get());
+        if (!reusable && (graph_small || sched_is_alt) && graph_alt_swap()) {
+            res = get_gf_res_prev();
+        }
+    }
+
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -2166,10 +2212,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    // (local) LLAMA_GRAPH_REUSE_MAX_TOKENS=<n>: reuse the previous graph only for steps of at most n tokens. A reused graph keeps its
-    // input copy, so the next step waits for the previous one: good for writing token by token, bad for a pipeline of large steps.
-    static const int64_t graph_reuse_max_tokens = [] { const char * v = getenv("LLAMA_GRAPH_REUSE_MAX_TOKENS"); return v ? atoll(v) : INT64_MAX; }();
-    if (!graph_reuse_disable && (int64_t) ubatch.n_tokens <= graph_reuse_max_tokens && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    if (graph_small && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2650,7 +2693,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                 {
-                    if (!did_optimize) {
+                    // (local) a priority decode does not move cells: the decodes in flight on the usual backends use them
+                    if (!did_optimize && !prio_active) {
                         did_optimize = true;
 
                         if (memory_update(true)) {
@@ -3389,6 +3433,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    graph_alt_drop(false); // (local) the reserve is made with the first scheduler, see sched_alt
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
@@ -3453,6 +3498,214 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     return gf;
+}
+
+bool llama_context::graph_alt_swap() {
+    if (!sched_alt) {
+        ggml_backend_sched_t s = ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload);
+        if (!s) {
+            return false;
+        }
+        sched_alt.reset(s);
+        ggml_backend_sched_set_copy_callback(s, sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(s, sched_graph_realloc, this);
+        const int64_t max_nodes = graph_max_nodes();
+        for (auto & res : gf_res_alt) {
+            res = std::make_unique<llm_graph_result>(max_nodes);
+        }
+        gf_res_alt_active = nullptr;
+        LLAMA_LOG_INFO("%s: second scheduler for the alternating graphs of this context\n", __func__);
+    }
+    std::swap(sched, sched_alt);
+    std::swap(gf_res_prev, gf_res_alt);
+    std::swap(gf_res_prev_active, gf_res_alt_active);
+    sched_is_alt = !sched_is_alt;
+    return true;
+}
+
+void llama_context::priority_swap() {
+    std::swap(sched, sched_prio);
+    std::swap(gf_res_prev, gf_res_prio);
+    std::swap(gf_res_prev_active, gf_res_prio_active);
+    std::swap(backends, backends_prio);
+    std::swap(backend_ptrs, backend_ptrs_prio);
+    std::swap(backend_cpu, backend_cpu_prio);
+    std::swap(set_n_threads_fns, set_n_threads_fns_prio);
+    std::swap(output_marks, output_marks_prio);
+    prio_active = !prio_active;
+    if (memory) {
+        memory->set_reuse_own_only(prio_active); // (local) see llama_memory_i
+    }
+    if (prio_section_fn) {
+        prio_section_fn(prio_active);
+    }
+}
+
+void llama_context::priority_drop(bool destroy) {
+    if (prio_active) {
+        priority_swap();
+    }
+    if (!sched_prio) {
+        return;
+    }
+    for (auto & backend : backends_prio) {
+        ggml_backend_synchronize(backend.get());
+    }
+    gf_res_prio_active = nullptr;
+    prio_marked = false;
+    if (destroy) {
+        for (auto & res : gf_res_prio) {
+            res.reset();
+        }
+        output_marks_prio.clear();
+        sched_prio.reset();
+        set_n_threads_fns_prio.clear();
+        backend_ptrs_prio.clear();
+        backend_cpu_prio = nullptr;
+        backends_prio.clear();
+    } else {
+        for (auto & res : gf_res_prio) {
+            res->reset();
+        }
+        ggml_backend_sched_reset(sched_prio.get());
+    }
+}
+
+bool llama_context::priority_begin() {
+    if (prio_active) {
+        return true;
+    }
+    // what a priority decode cannot do: device buffers and samplers that are tied to the usual backends, shared compute buffers
+    if (prio_failed || !sched || !memory || sched_need_reserve || sched_child || !ctx_children.empty() || moe_cache || opt_ctx ||
+            layer_inp_dev || h_nextn_dev || !sampling.samplers.empty() || cparams.cb_eval) {
+        return false;
+    }
+    // pending shifts and copies of the memory are computed by the usual backends, in order with the decodes in flight;
+    // the decode that follows must then take the usual way too
+    if (memory_update(false)) {
+        return false;
+    }
+    // (local) a memory that takes cells back behind the attention window: a priority decode needs empty cells, see llama_memory_i
+    if (memory->n_cells_free() < 256) {
+        return false;
+    }
+    if (!sched_prio) {
+        void (*set_side_fn)(ggml_backend_t, bool) = nullptr;
+        for (auto & backend : backends) {
+            if (backend.get() == backend_cpu) {
+                continue;
+            }
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto * fn_side    = reg ? (void (*)(ggml_backend_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_side") : nullptr;
+            auto * fn_section = reg ? (void (*)(bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_side_section") : nullptr;
+            if (!fn_side || !fn_section) {
+                LLAMA_LOG_WARN("%s: %s has no side backends, priority steps are off\n", __func__, ggml_backend_name(backend.get()));
+                prio_failed = true;
+                return false;
+            }
+            set_side_fn     = fn_side;
+            prio_section_fn = fn_section;
+        }
+        if (!set_side_fn) {
+            prio_failed = true;
+            return false;
+        }
+        std::vector<ggml_backend_ptr> made;
+        ggml_backend_t made_cpu = nullptr;
+        for (auto & backend : backends) {
+            const bool is_cpu = backend.get() == backend_cpu;
+            ggml_backend_t b = is_cpu ? ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)
+                                      : ggml_backend_dev_init(ggml_backend_get_device(backend.get()), nullptr);
+            if (b == nullptr) {
+                LLAMA_LOG_WARN("%s: failed to make a second %s backend, priority steps are off\n", __func__, ggml_backend_name(backend.get()));
+                prio_failed = true;
+                return false;
+            }
+            made.emplace_back(b);
+            if (is_cpu) {
+                made_cpu = b;
+            } else {
+                set_side_fn(b, true);
+            }
+        }
+        ggml_backend_sched_t s = nullptr;
+        {
+            std::vector<ggml_backend_t> ptrs;
+            for (auto & backend : made) {
+                ptrs.push_back(backend.get());
+            }
+            GGML_ASSERT(ptrs.size() == backend_buft.size());
+            s = ggml_backend_sched_new(ptrs.data(), backend_buft.data(), ptrs.size(), sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload);
+            if (!s) {
+                prio_failed = true;
+                return false;
+            }
+            backend_ptrs_prio = std::move(ptrs);
+        }
+        backends_prio    = std::move(made);
+        backend_cpu_prio = made_cpu;
+        set_n_threads_fns_prio.clear();
+        for (auto & backend : backends_prio) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (reg) {
+                auto fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+                if (fn) {
+                    set_n_threads_fns_prio.emplace_back(backend.get(), fn);
+                }
+            }
+        }
+        sched_prio.reset(s);
+        ggml_backend_sched_set_copy_callback(s, sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(s, sched_graph_realloc, this);
+        const int64_t max_nodes = graph_max_nodes();
+        for (auto & res : gf_res_prio) {
+            res = std::make_unique<llm_graph_result>(max_nodes);
+        }
+        gf_res_prio_active = nullptr;
+        output_marks_prio.clear();
+        LLAMA_LOG_INFO("%s: second set of backends for priority steps (%zu backends)\n", __func__, backends_prio.size());
+    }
+    priority_swap();
+    return true;
+}
+
+void llama_context::priority_end() {
+    if (prio_active) {
+        priority_swap();
+    }
+}
+
+bool llama_priority_begin(llama_context * ctx) {
+    return ctx->priority_begin();
+}
+
+void llama_priority_end(llama_context * ctx) {
+    ctx->priority_end();
+}
+
+void llama_context::graph_alt_drop(bool destroy) {
+    if (!sched_alt) {
+        return;
+    }
+    if (sched_is_alt) {
+        graph_alt_swap();
+    }
+    gf_res_alt_active = nullptr;
+    if (destroy) {
+        synchronize();
+        for (auto & res : gf_res_alt) {
+            res.reset();
+        }
+        sched_alt.reset();
+    } else {
+        for (auto & res : gf_res_alt) {
+            res->reset();
+        }
+        ggml_backend_sched_reset(sched_alt.get());
+    }
 }
 
 llm_graph_params llama_context::graph_params(
@@ -5182,9 +5435,21 @@ void llama_context::output_mark() {
     for (auto & m : output_marks) {
         ggml_backend_event_record(m.second.get(), m.first);
     }
+    if (prio_active) {
+        prio_marked = true; // (local) see llama_priority_begin
+    }
 }
 
 void llama_context::output_wait() {
+    if (prio_marked) {
+        // (local) the marks of the priority decode, see llama_priority_begin
+        prio_marked = false;
+        // the backends are synchronized, not only the marks: a side backend makes its large reads then
+        for (auto & backend : (prio_active ? backends : backends_prio)) {
+            ggml_backend_synchronize(backend.get());
+        }
+        return;
+    }
     if (output_marks.empty()) {
         synchronize();
         return;
@@ -5237,6 +5502,17 @@ const float * llama_context::output_lane_logits(int32_t lane) {
         ggml_backend_event_synchronize(l.event.get());
     }
     return l.data;
+}
+
+bool llama_output_lane_done(llama_context * ctx, int32_t lane) {
+    auto it = ctx->output_lanes.find(lane);
+    if (it == ctx->output_lanes.end() || !it->second.event) {
+        return true;
+    }
+    auto * dev = ctx->get_model().dev_output();
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto * fn = reg ? (bool (*)(ggml_backend_event_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_event_done") : nullptr;
+    return fn ? fn(it->second.event.get()) : true;
 }
 
 void llama_output_lane_begin(llama_context * ctx, int32_t lane) {

@@ -1540,6 +1540,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int ncg    = ids ? 1 : mmq_few_ncg(ne11);
     const int cc     = ggml_cuda_info().devices[ctx.device].cc;
     const bool fp4   = !ids && mmq_few_use_fp4(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
+    ggml_cuda_mm_kernel_tag = fp4 ? "few-fp4" : "few";
 
     if (src0->type == GGML_TYPE_F8_E4M3) {
         GGML_ASSERT(!ids);

@@ -1092,12 +1092,18 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     if (!can_use) {
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
+                        // (local) see llama_memory_i::set_reuse_own_only
+                        bool own = !reuse_own_only;
+                        for (uint32_t k = 0; !own && k < ubatch.n_seqs_unq; ++k) {
+                            own = ubatch.seq_id_unq[k] == seq_id_cell;
+                        }
+
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (own && llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
                             can_use = true;
                         }
                     }
-                } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
+                } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE && !reuse_own_only) {
                     const llama_pos pos_cell = cells.pos_get(idx);
                     const auto &    seq_set  = cells.seq_get_all(idx);
 
@@ -1252,6 +1258,14 @@ bool llama_kv_cache::get_can_shift() const {
     return true;
 }
 
+uint32_t llama_kv_cache::get_n_free() const {
+    if (n_stream != 1) {
+        return UINT32_MAX;
+    }
+    const auto & cells = v_cells[0];
+    return cells.size() - cells.get_used();
+}
+
 uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 
@@ -1392,7 +1406,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
     return res;
 }
 
-uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch, bool grouped) const {
     if (n_stream != 1) {
         return 0;
     }
@@ -1406,6 +1420,28 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+
+    if (grouped) {
+        static const bool timing = getenv("LLAMA_MASK_RANGE_TIMING") != nullptr;
+        static int64_t t_us = 0, n_timed = 0;
+        const int64_t t0 = timing ? ggml_time_us() : 0;
+        // exact: a cell carried by some but not all sequences of a slice is listed once per sequence, so the list can be longer than the cache
+        std::vector<llama_kv_rows_layout> layouts;
+        cells.get_seq_cells_grouped(slices, nullptr, 0, layouts);
+        for (const auto & layout : layouts) {
+            n_max = std::max(n_max, layout.n_rows);
+        }
+
+        if (timing) {
+            t_us += ggml_time_us() - t0;
+            if (++n_timed % 200 == 0) {
+                LLAMA_LOG_WARN("%s: range timing, last 200 counts: %.2f ms per count\n", __func__, t_us/200e3);
+                t_us = 0;
+            }
+        }
+
+        return std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur));
+    }
 
     for (uint32_t s = 0; s < n_slices; ++s) {
         // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
@@ -1919,7 +1955,227 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// range mask: per token the two runs of rows that it attends to, [r0, r1) in the cells carried by all sequences of the slice
+// and [r2, r3) in the other cells of its sequence. Each group is in (pos, y, x) order, so the causal rule cuts a group at its
+// upper end and the SWA at its lower end. An empty run is (0, 0).
+static void set_input_attn_range(
+        const llama_kv_cells & cells,
+        const llama_ubatch * ubatch,
+        const std::vector<llama_kv_rows_slice> & slices,
+        const std::vector<llama_kv_rows_layout> & layouts,
+        const int32_t * rows_all,
+        int64_t n_rows,
+        uint32_t n_swa,
+        llama_swa_type swa_type,
+        bool block_uniform,
+        int32_t * data) {
+    const uint32_t n_tokens = ubatch->n_tokens;
+    const uint32_t n_slices = (uint32_t) slices.size();
+    const uint32_t n_tps    = n_tokens/n_slices;
+
+    const bool is_2d = ubatch->is_pos_2d();
+
+    // first token of each sequence, used when the mask rows are shared within a sequence
+    std::vector<uint32_t> seq_first;
+    if (block_uniform) {
+        seq_first.assign(LLAMA_MAX_SEQ, n_tokens);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            seq_first[seq_id] = std::min(seq_first[seq_id], i);
+        }
+    }
+
+    // index of each sequence in its slice
+    std::vector<int32_t> seq_idx(LLAMA_MAX_SEQ, -1);
+
+    for (uint32_t s = 0; s < n_slices; ++s) {
+        const auto & layout = layouts[s];
+        const int32_t * rows = rows_all + s*n_rows;
+
+        for (size_t k = 0; k < slices[s].seq_ids.size(); ++k) {
+            seq_idx[slices[s].seq_ids[k]] = (int32_t) k;
+        }
+
+        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = s*n_tps + ii;
+
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+
+            const int32_t k = seq_idx[seq_id];
+            GGML_ASSERT(k >= 0);
+
+            const uint32_t iq = block_uniform ? seq_first[seq_id] : i;
+
+            const llama_pos p1   = ubatch->pos[iq];
+            const llama_pos p1_x = is_2d ? ubatch->pos[iq + n_tokens*2] : 0;
+            const llama_pos p1_y = is_2d ? ubatch->pos[iq + n_tokens]   : 0;
+
+            // the cells below this position are masked by the SWA, see llama_hparams::is_masked_swa
+            llama_pos p_lo = INT32_MIN;
+            if (swa_type == LLAMA_SWA_TYPE_STANDARD) {
+                p_lo = p1 - (llama_pos) n_swa + 1;
+            } else if (swa_type == LLAMA_SWA_TYPE_CHUNKED) {
+                p_lo = (p1/(llama_pos) n_swa)*(llama_pos) n_swa;
+            }
+
+            auto run = [&](uint32_t b, uint32_t n, int32_t * dst) {
+                const int32_t * first = rows + b;
+                const int32_t * last  = first + n;
+
+                const int32_t * lo = std::partition_point(first, last, [&](int32_t c) {
+                    return cells.pos_get(c) < p_lo;
+                });
+
+                // same rule as the mask table: future positions are masked, and for M-RoPE the cells of the same position that come later in 2D
+                const int32_t * hi = std::partition_point(lo, last, [&](int32_t c) {
+                    const llama_pos p0 = cells.pos_get(c);
+                    if (p0 != p1) {
+                        return p0 < p1;
+                    }
+                    return !is_2d || !cells.ext_get(c).is_2d_gt(p1_x, p1_y);
+                });
+
+                if (hi > lo) {
+                    dst[0] = (int32_t) (lo - rows);
+                    dst[1] = (int32_t) (hi - rows);
+                } else {
+                    dst[0] = 0;
+                    dst[1] = 0;
+                }
+            };
+
+            int32_t * dst = data + 4*(size_t) i;
+
+            run(0,                   layout.n_common,     dst);
+            run(layout.own_start[k], layout.own_count[k], dst + 2);
+        }
+
+        for (const llama_seq_id seq_id : slices[s].seq_ids) {
+            seq_idx[seq_id] = -1;
+        }
+    }
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (attn_mask.range) {
+        GGML_ASSERT(attn_mask.rows && attn_mask.raw);
+        GGML_ASSERT(n_stream == 1);
+        GGML_ASSERT(causal_attn && !hparams.use_alibi);
+        GGML_ASSERT(swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD || swa_type == LLAMA_SWA_TYPE_CHUNKED);
+
+        const int64_t n_rows   = attn_mask.rows->ne[0];
+        const int64_t n_slices = attn_mask.rows->ne[1];
+
+        const auto & cells = v_cells[0];
+
+        const auto slices = get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type);
+
+        // the rows are needed for the ranges even if the graph does not read them
+        std::vector<int32_t> rows_tmp;
+        int32_t * rows;
+        if (attn_mask.rows->buffer) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
+            rows = (int32_t *) attn_mask.rows->data;
+        } else if (attn_mask.raw->buffer) {
+            rows_tmp.resize(n_rows*n_slices);
+            rows = rows_tmp.data();
+        } else {
+            return;
+        }
+
+        static const bool timing = getenv("LLAMA_MASK_RANGE_TIMING") != nullptr;
+        static int64_t t_us_rows = 0, t_us_range = 0, n_timed = 0;
+        const int64_t t0 = timing ? ggml_time_us() : 0;
+
+        std::vector<llama_kv_rows_layout> layouts;
+        cells.get_seq_cells_grouped(slices, rows, n_rows, layouts);
+
+        const int64_t t1 = timing ? ggml_time_us() : 0;
+
+        if (attn_mask.raw->buffer) {
+            ggml_tensor * dst = attn_mask.raw;
+
+            GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+            GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->ne[0] == 4 && dst->ne[3] == n_slices);
+            GGML_ASSERT(dst->ne[1]*n_slices == ubatch->n_tokens);
+
+            set_input_attn_range(cells, ubatch, slices, layouts, rows, n_rows, n_swa, swa_type, attn_mask.block_uniform, (int32_t *) dst->data);
+
+            if (timing) {
+                t_us_rows  += t1 - t0;
+                t_us_range += ggml_time_us() - t1;
+                if (++n_timed % 200 == 0) {
+                    LLAMA_LOG_WARN("%s: range timing, last 200 masks: rows %.2f ms, ranges %.2f ms per mask (%lld rows, %u tokens)\n", __func__, t_us_rows/200e3, t_us_range/200e3, (long long) n_rows, ubatch->n_tokens);
+                    t_us_rows = t_us_range = 0;
+                }
+            }
+
+            static const bool check = getenv("LLAMA_MASK_RANGE_CHECK") != nullptr;
+            if (check) {
+                // build the mask table over the same rows and compare the cells that each token attends to
+                const int64_t n_tps = ubatch->n_tokens/n_slices;
+
+                std::vector<ggml_fp16_t> table((size_t) n_rows*ubatch->n_tokens);
+
+                const args_set_input_attn_mask args = {
+                    /*.hparams          =*/ hparams,
+                    /*.ubatch           =*/ ubatch,
+                    /*.v_cells          =*/ v_cells,
+                    /*.seq_to_stream    =*/ seq_to_stream,
+                    /*.n_swa            =*/ n_swa,
+                    /*.swa_type         =*/ swa_type,
+                    /*.n_kv             =*/ n_rows,
+                    /*.n_stream         =*/ n_slices,
+                    /*.n_tps            =*/ n_tps,
+                    /*.rows             =*/ rows,
+                    /*.block_uniform    =*/ attn_mask.block_uniform,
+                };
+                set_input_attn_mask_impl<ggml_fp16_t>(args, table.data(), true);
+
+                const ggml_fp16_t keep = llama_cast<ggml_fp16_t>(0.0f);
+                const int32_t * range = (const int32_t *) dst->data;
+
+                std::vector<int32_t> a;
+                std::vector<int32_t> b;
+                for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+                    const int32_t * r    = range + 4*(size_t) i;
+                    const int32_t * rs   = rows + (i/n_tps)*n_rows;
+                    const ggml_fp16_t * t = table.data() + (size_t) n_rows*i;
+
+                    // a cell listed for several sequences is seen several times in the table and once through the ranges
+                    a.clear();
+                    for (int64_t c = 0; c < n_rows; ++c) {
+                        if (memcmp(&t[c], &keep, sizeof(keep)) == 0) {
+                            a.push_back(rs[c]);
+                        }
+                    }
+                    std::sort(a.begin(), a.end());
+                    a.erase(std::unique(a.begin(), a.end()), a.end());
+
+                    b.clear();
+                    for (int32_t c = r[0]; c < r[1]; ++c) { b.push_back(rs[c]); }
+                    for (int32_t c = r[2]; c < r[3]; ++c) { b.push_back(rs[c]); }
+                    std::sort(b.begin(), b.end());
+
+                    if (a != b) {
+                        LLAMA_LOG_ERROR("%s: range mask check failed: token %u of %u, seq %d, pos %d, table %zu cells, ranges [%d, %d) [%d, %d) %zu cells, %lld rows, %lld slices\n",
+                                __func__, i, ubatch->n_tokens, ubatch->seq_id[i][0], ubatch->pos[i], a.size(), r[0], r[1], r[2], r[3], b.size(),
+                                (long long) n_rows, (long long) n_slices);
+                        GGML_ABORT("range mask check failed");
+                    }
+                }
+
+                static int n_checked = 0;
+                if (n_checked++ < 8 || n_checked % 1000 == 0) {
+                    LLAMA_LOG_WARN("%s: range mask check ok (%d ubatches): %u tokens, %lld rows, %lld slices\n",
+                            __func__, n_checked, ubatch->n_tokens, (long long) n_rows, (long long) n_slices);
+                }
+            }
+        }
+
+        return;
+    }
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -3143,6 +3399,16 @@ llama_kv_cache_context::llama_kv_cache_context(
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
 
+    // (local) LLAMA_KV_ROWS_RESERVE=<n>: the reserved graph counts at most n rows per row list. The default counts the whole cache
+    // for each of the n_seq_max lists of a step, while one list holds the cells of one sequence, which the context of a slot bounds.
+    // A step that needs more than was reserved makes the scheduler allocate again.
+    {
+        static const uint32_t rows_reserve = [] { const char * v = getenv("LLAMA_KV_ROWS_RESERVE"); return v ? (uint32_t) std::max(0, atoi(v)) : 0u; }();
+        if (rows_reserve > 0 && n_kv_rows > rows_reserve) {
+            n_kv_rows = GGML_PAD(rows_reserve, 256);
+        }
+    }
+
     const uint32_t n_stream = kv->get_n_stream();
 
     // create a dummy slot info - the actual data is irrelevant. we just need to build the graph
@@ -3197,6 +3463,7 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    n_kv_rows_grouped = -1;
 
     return true;
 }
@@ -3215,8 +3482,17 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
-uint32_t llama_kv_cache_context::get_n_kv_rows() const {
-    return n_kv_rows;
+uint32_t llama_kv_cache_context::get_n_kv_rows(bool grouped) const {
+    // the worst case of the graph reservation and the caches that do not use rows are the same for both layouts
+    if (!grouped || n_kv_rows == 0 || ubatches.empty()) {
+        return n_kv_rows;
+    }
+
+    if (n_kv_rows_grouped < 0) {
+        n_kv_rows_grouped = kv->get_n_kv_rows(ubatches[i_cur], true);
+    }
+
+    return (uint32_t) n_kv_rows_grouped;
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

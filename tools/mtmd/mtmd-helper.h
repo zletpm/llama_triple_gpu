@@ -214,6 +214,21 @@ MTMD_API int32_t mtmd_helper_decode_image_chunk(mtmd_context * ctx,
                                                 mtmd_helper_post_decode_callback callback,
                                                 void * user_data);
 
+// (local) the rows [offset, offset + n_part) of the chunk only, with the positions they have in the whole chunk: the caller decodes an
+// image in parts and lets other sequences compute in between. n_past is the position of the chunk's first row.
+// mtmd_helper_image_chunk_can_split() tells whether a chunk may be decoded this way (not with non-causal attention, not for cross attention)
+MTMD_API bool mtmd_helper_image_chunk_can_split(mtmd_context * ctx, struct llama_context * lctx, const mtmd_input_chunk * chunk);
+MTMD_API int32_t mtmd_helper_decode_image_chunk_part(mtmd_context * ctx,
+                                                     struct llama_context * lctx,
+                                                     const mtmd_input_chunk * chunk,
+                                                     float * encoded_embd,
+                                                     llama_pos n_past,
+                                                     llama_seq_id seq_id,
+                                                     int32_t offset,
+                                                     int32_t n_part,
+                                                     mtmd_helper_post_decode_callback callback,
+                                                     void * user_data);
+
 //
 // video input helpers (requires ffmpeg/ffprobe installed on the system, or a mtmd_helper_video_decoder)
 // the notion of video only exists at the helper level, it is not visible to the core mtmd library

@@ -45,7 +45,21 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     ggml_tensor * inv_perm = inp_i32("muse_glimmer_inv_perm", n_tok);
     ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_pooled);
 
-    ggml_tensor * sp_mask = build_inp_attn_mask(n_tok, n_tok);
+    // (local) LLAMA_MTMD_WINDOW_ATTN=1: the sparse layers compute each window on its own (see build_vit_opts::attn_segments),
+    // not all n_tok x n_tok pairs under a mask. No mask input then, see mtmd-subcontext.cpp
+    static const bool window_attn = [] { const char * v = getenv("LLAMA_MTMD_WINDOW_ATTN"); return v != nullptr && atoi(v) != 0; }();
+    std::vector<int> segments;
+    if (window_attn) {
+        // the windows in the order of muse_glimmer_sp_perm
+        const int win = (int) std::sqrt((double) model.position_embeddings->ne[1]);
+        for (int wy = 0; wy * win < n_patches_y; wy++) {
+            for (int wx = 0; wx * win < n_patches_x; wx++) {
+                segments.push_back(std::min(win, n_patches_y - wy * win) * std::min(win, n_patches_x - wx * win));
+            }
+        }
+    }
+
+    ggml_tensor * sp_mask = window_attn ? nullptr : build_inp_attn_mask(n_tok, n_tok);
 
     // patchify + bilinear-resized learned pos-emb
     const int n_per_side = (int) std::sqrt(model.position_embeddings->ne[1]);
@@ -87,9 +101,11 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
 
     // per-layer mask: sparse layers get sp_mask, global layers (every sf-th and last) get none
     std::vector<ggml_tensor *> attn_mask_layers(n_layer);
+    std::vector<char> attn_segment_layers(n_layer);
     for (int il = 0; il < n_layer; ++il) {
         const bool is_global = (il == n_layer - 1) || ((il + 1) % sf == 0);
         attn_mask_layers[il] = is_global ? nullptr : sp_mask;
+        attn_segment_layers[il] = is_global ? 0 : 1;
     }
 
     // 2D RoPE: first half of head_dim uses width pos, second half uses height pos
@@ -99,6 +115,10 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
 
     build_vit_opts opts;
     opts.attn_mask_layers = std::move(attn_mask_layers);
+    if (window_attn) {
+        opts.attn_segments       = std::move(segments);
+        opts.attn_segment_layers = std::move(attn_segment_layers);
+    }
 
     // pre_ln, per-layer transformer, post_ln (all inside build_vit); reference uses exact (erf) GELU
     x = build_vit(x, n_tok, NORM_TYPE_NORMAL, FFN_GELU_ERF, nullptr, add_pos, opts);

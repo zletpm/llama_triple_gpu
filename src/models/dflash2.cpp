@@ -140,9 +140,34 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    ggml_tensor * unary_rows  = ggml_get_rows(ctx0, logits_rows, candidates);
+    ggml_tensor * unary       = ggml_reshape_2d(ctx0, unary_rows, top_k, n_tokens);
+
+    // (local) LLAMA_DFLASH2_TOPK_AT_HEAD=1: the top-k and its scores are taken on the device of the lm head (it can be the
+    // target's, on another device), so the candidates travel to the selector, not the logits of the whole vocabulary
+    static const bool topk_at_head = [] { const char * v = getenv("LLAMA_DFLASH2_TOPK_AT_HEAD"); return v != nullptr && atoi(v) != 0; }();
+    if (topk_at_head && g.sched) {
+        const ggml_tensor * head = llama_model_dflash::get_lm_head(g, model);
+        ggml_backend_buffer_t head_buf = head ? (head->view_src ? head->view_src->buffer : head->buffer) : nullptr;
+        if (head_buf) {
+            auto * buft = ggml_backend_buffer_get_type(head_buf);
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(g.sched, i);
+                if (ggml_backend_supports_buft(backend, buft) && ggml_backend_supports_op(backend, candidates) && ggml_backend_supports_op(backend, unary_rows)) {
+                    ggml_backend_sched_set_tensor_backend(g.sched, candidates, backend);
+                    ggml_backend_sched_set_tensor_backend(g.sched, unary_rows, backend);
+                    break;
+                }
+            }
+        }
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+    if (topk_at_head && g.sched) {
+        // node order: the device of the layers finishes its part (the gate) first, then the device of the head takes the
+        // top-k, then the rest of the selector: three pieces of graph, not five
+        ggml_build_forward_expand(g.gf, gate);
+        ggml_build_forward_expand(g.gf, unary_rows);
+    }
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.

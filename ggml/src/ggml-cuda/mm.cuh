@@ -2,6 +2,9 @@
 
 #include "common-context.cuh"
 
+// which mat-mul kernel ran last on this thread, for GGML_CUDA_OP_PROFILE
+extern thread_local const char * ggml_cuda_mm_kernel_tag;
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
     const ggml_tensor * gate = nullptr;

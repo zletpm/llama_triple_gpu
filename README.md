@@ -28,7 +28,7 @@ Measured on one Windows 11 PC (RTX 5090 Laptop + RTX 5070 Ti + RTX 5080) with Mu
 | Official llama.cpp, 2 cards | about 1,400 |
 | **This fork, 3 cards** | **about 2,300** |
 
-One long prompt is read at about 7,400 tokens per second (official: about 3,900). Writing a single answer is as fast as official, not faster.
+One long prompt is read at about 7,400 tokens per second (official: about 3,900). Writing a single answer is as fast as official, not faster. Images are read about 2× as fast, on a single card too (`LLAMA_MTMD_WINDOW_ATTN=1`).
 
 **Try it** (build this branch first). Set these, then start `llama-server` with `-sm layer -ngl 99` and no `-ot` rule:
 
@@ -40,7 +40,7 @@ One long prompt is read at about 7,400 tokens per second (official: about 3,900)
 
 The log must say `pipeline parallelism enabled`.
 
-**Limits.** Tested on one PC and one model, Windows + CUDA only. All code was written by AI and has not been reviewed by the llama.cpp maintainers.
+**Limits.** Tested on one PC and one model, Windows + CUDA only. The switches added on 2026-12-28 (window-only KV, image head) are new: settings that should be equivalent give slightly different token probabilities, cause not found yet. All code was written by AI and has not been reviewed by the llama.cpp maintainers.
 
 Numbers, settings and how it works: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-gpu/TRIPLE_GPU.md). If it works for you, please open an issue with your cards and your before/after numbers.
 
@@ -54,7 +54,7 @@ Numbers, settings and how it works: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-
 | 官方 llama.cpp，2 张卡 | 约 1,400 |
 | **本分支，3 张卡** | **约 2,300** |
 
-读一个长提示约 7,400 token/秒（官方约 3,900）。单个回答的写字速度和官方持平，不是更快。
+读一个长提示约 7,400 token/秒（官方约 3,900）。单个回答的写字速度和官方持平，不是更快。读图快约一倍，单卡也一样（`LLAMA_MTMD_WINDOW_ATTN=1`）。
 
 **怎么用**（先编译本分支）。设下面的变量，再用 `-sm layer -ngl 99` 启动 `llama-server`，不要加 `-ot` 规则：
 
@@ -66,7 +66,7 @@ Numbers, settings and how it works: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-
 
 日志里要有 `pipeline parallelism enabled`。
 
-**限制。** 只在一台电脑、一个模型上测过，只支持 Windows + CUDA。全部代码由 AI 编写，未经 llama.cpp 维护者审阅。
+**限制。** 只在一台电脑、一个模型上测过，只支持 Windows + CUDA。2026-12-28 新加的开关（窗口层只存窗口、图头）还很新：本该等价的设置之间 token 概率略有差异，原因未查清。全部代码由 AI 编写，未经 llama.cpp 维护者审阅。
 
 数字、设置和原理见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。如果对你有用，请开一个 issue 写上你的显卡和前后速度。
 

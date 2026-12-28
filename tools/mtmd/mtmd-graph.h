@@ -16,6 +16,11 @@ struct build_vit_opts {
     // TODO @ngxson : merge attn_mask and attn_mask_layers into one call
     std::vector<ggml_tensor *> attn_mask_layers; // one per layer
 
+    // (local) attention that stays inside segments of consecutive tokens (a block-diagonal mask): the layers marked in
+    // attn_segment_layers are computed segment by segment, without a mask. attn_segments: the lengths, they add up to n_pos
+    std::vector<int>  attn_segments;
+    std::vector<char> attn_segment_layers; // one per layer
+
     // hook at layer output embeddings
     std::function<void(ggml_tensor * cur, int il)> callback_layer_out = nullptr;
 

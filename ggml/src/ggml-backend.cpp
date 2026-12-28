@@ -2193,10 +2193,21 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
+    if (getenv("GGML_ALLOC_TRACE") && sched->graph.n_nodes > 800) {
+        static int prev_nodes = 0, prev_leafs = 0, prev_splits = 0, n_trace = 0;
+        if ((prev_nodes != sched->graph.n_nodes || prev_leafs != sched->graph.n_leafs || prev_splits != sched->n_splits) && n_trace++ < 40) {
+            GGML_LOG_WARN("%s: graph shape %d nodes, %d leafs, %d splits (before: %d, %d, %d)\n", __func__, sched->graph.n_nodes, sched->graph.n_leafs, sched->n_splits, prev_nodes, prev_leafs, prev_splits);
+            for (int i = 0; i < sched->n_splits && n_trace < 6; i++) {
+                GGML_LOG_WARN("%s:   split %d: backend %d, %d inputs, %d nodes\n", __func__, i, sched->splits[i].backend_id, sched->splits[i].n_inputs, sched->splits[i].graph.n_nodes);
+            }
+        }
+        prev_nodes = sched->graph.n_nodes; prev_leafs = sched->graph.n_leafs; prev_splits = sched->n_splits;
+    }
     for (int i = 0; i < sched->graph.n_nodes; i++) {
         if (sched->node_backend_ids[i] != sched->prev_node_backend_ids[i] &&
             sched->bufts[sched->node_backend_ids[i]] != sched->bufts[sched->prev_node_backend_ids[i]]) {
             backend_ids_changed = true;
+            if (getenv("GGML_ALLOC_TRACE")) { static int n_trace = 0; if (sched->graph.n_nodes > 100 && sched->graph.n_nodes != 724 && n_trace++ < 20) { GGML_LOG_WARN("%s: backend of node %d %s (%s) changed %d -> %d, %d nodes\n", __func__, i, sched->graph.nodes[i]->name, ggml_op_name(sched->graph.nodes[i]->op), sched->prev_node_backend_ids[i], sched->node_backend_ids[i], sched->graph.n_nodes); } }
             break;
         }
     }
@@ -2205,6 +2216,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             if (sched->leaf_backend_ids[i] != sched->prev_leaf_backend_ids[i] &&
                 sched->bufts[sched->leaf_backend_ids[i]] != sched->bufts[sched->prev_leaf_backend_ids[i]]) {
                 backend_ids_changed = true;
+                if (getenv("GGML_ALLOC_TRACE")) { static int n_trace = 0; if (sched->graph.n_nodes > 100 && sched->graph.n_nodes != 724 && n_trace++ < 20) { GGML_LOG_WARN("%s: backend of leaf %d %s changed %d -> %d, %d leafs\n", __func__, i, sched->graph.leafs[i]->name, sched->prev_leaf_backend_ids[i], sched->leaf_backend_ids[i], sched->graph.n_leafs); } }
                 break;
             }
         }

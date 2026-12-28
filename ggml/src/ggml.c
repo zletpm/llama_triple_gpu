@@ -5570,9 +5570,13 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     GGML_ASSERT(q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0);
     // TODO: check if vT can be multiplied by (k*qT)
 
+    // range mask: I32 [4, n_batch, 1, ne3], query j of a slice attends to the mask columns r[0] <= c < r[1] (only with kv_rows)
+    const bool mask_range = mask && mask->type == GGML_TYPE_I32;
+    GGML_ASSERT(!mask_range || (kv_rows && mask->ne[0] == 4 && mask->ne[2] == 1));
+
     if (kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
-        GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
+        GGML_ASSERT(mask && (mask_range || mask->ne[0] == kv_rows->ne[0]));
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
         GGML_ASSERT(k->ne[3] == 1);
@@ -5583,7 +5587,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     }
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask_range);
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 

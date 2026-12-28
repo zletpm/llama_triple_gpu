@@ -398,6 +398,10 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // range mask (needs rows): raw is I32 [4, n_batch/n_slices, 1, n_slices], per token two row ranges [r0, r1) and [r2, r3)
+    // the rows of a slice are grouped so that the cells a token attends to are at most two runs (see llama_kv_cells::get_seq_cells_grouped)
+    bool range = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {

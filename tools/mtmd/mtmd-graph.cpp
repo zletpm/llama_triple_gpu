@@ -252,9 +252,46 @@ ggml_tensor * mtmd_graph::build_vit(
                 cb(Vcur, "Vcur_normed", il);
             }
 
+            const bool by_segments = B == 1 && !opts.attn_segments.empty() &&
+                opts.attn_segment_layers.size() > (size_t) il && opts.attn_segment_layers[il] != 0;
+            if (by_segments) {
+                // (local) see build_vit_opts::attn_segments: only the pairs inside a segment are computed
+                auto whole = [&](ggml_tensor * t) { return ggml_is_contiguous(t) ? t : ggml_cont(ctx0, t); };
+                Qcur = whole(Qcur);
+                Kcur = whole(Kcur);
+                Vcur = whole(Vcur);
+                std::vector<ggml_tensor *> parts;
+                int64_t off = 0;
+                for (const int len : opts.attn_segments) {
+                    auto seg = [&](ggml_tensor * t) {
+                        return ggml_view_4d(ctx0, t, t->ne[0], t->ne[1], len, 1, t->nb[1], t->nb[2], t->nb[2] * len, t->nb[2] * off);
+                    };
+                    parts.push_back(build_attn(nullptr, nullptr, seg(Qcur), seg(Kcur), seg(Vcur), nullptr, kq_scale, il));
+                    off += len;
+                }
+                GGML_ASSERT(off == n_pos);
+                while (parts.size() > 1) { // in pairs: a row is copied log2(n) times
+                    std::vector<ggml_tensor *> next;
+                    for (size_t k = 0; k + 1 < parts.size(); k += 2) {
+                        next.push_back(ggml_concat(ctx0, parts[k], parts[k + 1], 1));
+                    }
+                    if (parts.size() % 2 == 1) {
+                        next.push_back(parts.back());
+                    }
+                    parts = std::move(next);
+                }
+                cur = parts[0];
+                if (layer.o_w) {
+                    cur = build_mm(layer.o_w, cur);
+                }
+                if (layer.o_b) {
+                    cur = ggml_add(ctx0, cur, layer.o_b);
+                }
+            } else {
             // build_attn returns a flat 2D [n_embd, n_pos*B]
             cur = build_attn(layer.o_w, layer.o_b,
                 Qcur, Kcur, Vcur, attn_mask, kq_scale, il);
+            }
             cb(cur, "attn_out", il);
         }
 

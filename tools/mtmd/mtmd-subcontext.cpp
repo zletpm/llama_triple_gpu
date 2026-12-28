@@ -1496,6 +1496,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_i32("muse_glimmer_pos_h",    rpos_h);
 
                 // block-diagonal window mask (permuted order)
+                // (local) LLAMA_MTMD_WINDOW_ATTN=1: the graph computes window by window and has no mask input, see muse-glimmer.cpp
+                static const bool window_attn = [] { const char * v = getenv("LLAMA_MTMD_WINDOW_ATTN"); return v != nullptr && atoi(v) != 0; }();
+                if (!window_attn) {
                 std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
                 {
                     int off = 0;
@@ -1507,6 +1510,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     }
                 }
                 set_input_attn_mask(sp_mask);
+                }
 
                 // pixel-shuffle gather (raster order, after optional video pf x pf average pool): f*f spatial neighbours grouped
                 const int pf = imgs.is_video ? hparams.video_pool_factor : 1;

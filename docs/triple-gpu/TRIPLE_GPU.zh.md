@@ -312,3 +312,17 @@ All code in this branch was written by AI under zletpm's direction and has not b
 zletpm。他发现每张卡只有约 65% 的时间在忙；从算力推断（5080 + 5070 Ti 约等于一张台式机 5090）这是软件造成的损失；决定修改引擎源码；在第一次三卡测试反而变慢之后坚持再试三卡；在服务端改动被判断为不值得做之后仍推动去做；定下验收测试；硬件由他搭建和运行。
 zletpm's Claude assistant — 在 zletpm 的电脑上工作的 AI 助手：Claude Code（Anthropic），使用的模型是 Claude Opus 5.6（前一部分工作）和 Claude Fable 5.2（其余部分）。在 zletpm 的指导下做追踪、写代码、做测量。这些文档的初稿由另一个使用 Claude Sonnet 的 Claude Code 助手撰写。
 本分支的全部代码由 AI 在 zletpm 的指导下编写，未经 llama.cpp 维护者审查。
+
+## 2026-12-28 新加的开关
+
+默认都是关的。
+
+| 开关 | 作用 |
+|---|---|
+| `LLAMA_MTMD_WINDOW_ATTN=1` | Muse 图头：窗口层按窗口算注意力，不再在掩码下算全量。每张图快约一倍，单卡也一样。 |
+| 不加 `--swa-full`，并设 `LLAMA_SERVER_SHARE_SWA=1`、`LLAMA_KV_SWA_EXTRA=65536`、`LLAMA_SERVER_REUSE_WHOLE_SWA=1` | 滑动窗口层只存窗口。这里 100 万 token 上下文少用约 12 GB 显存。往前回退得远要靠检查点（`-ctxcp`）。 |
+| `LLAMA_KV_ROWS_RESERVE=<行数>` | 预留的计算缓冲每条序列最多按这么多行算（这里设 700000，每卡少约 0.8 GB）。 |
+| `LLAMA_SERVER_CKPT_SHORT_TAIL=64`、`LLAMA_SERVER_CKPT_SKIP_ONE_TOKEN=1` | 短的提示结尾和只要 1 个 token 的请求少做检查点。 |
+| `LLAMA_SERVER_IMAGE_CACHE_MB`、`LLAMA_SERVER_IMAGE_ASYNC=1`、`LLAMA_SERVER_IMAGE_PART=<行数>` | 图头结果缓存在内存里；图头不占主线程；图片分段送进模型，写字不停。 |
+| `LLAMA_SERVER_LANES_PRIORITY=1`、`GGML_CUDA_KEEP_BUSY=<设备号>` | 有别的负载时写字的步优先；一个极小的内核防止笔记本显卡降频。 |
+| `GGML_CUDA_TIMELINE=<文件>`、`GGML_CUDA_OP_PROFILE=1`、`LLAMA_SERVER_PHASE_TRACE=<文件>` | 诊断用：看每张卡什么时候在算。 |

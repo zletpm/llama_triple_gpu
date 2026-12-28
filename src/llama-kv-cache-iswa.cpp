@@ -70,7 +70,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    // (local) LLAMA_KV_SWA_EXTRA=<cells>: room on top of one window per sequence, for requests that are read in several
+    // batches in flight and for priority decodes, which do not take the cells of other sequences
+    static const uint32_t swa_extra = [] { const char * v = getenv("LLAMA_KV_SWA_EXTRA"); return v ? (uint32_t) std::max(0, atoi(v)) : 0u; }();
+    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch + swa_extra), 256);
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
@@ -246,6 +249,18 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_full() {
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_kv_cache_iswa_context>(this, lctx, optimize);
+}
+
+void llama_kv_cache_iswa::set_reuse_own_only(bool value) {
+    kv_base->set_reuse_own_only(value);
+    kv_swa ->set_reuse_own_only(value);
+}
+
+uint32_t llama_kv_cache_iswa::n_cells_free() const {
+    if (kv_swa->get_size() == kv_base->get_size()) {
+        return UINT32_MAX; // full-size SWA cache: no cell is taken back
+    }
+    return kv_swa->get_n_free();
 }
 
 bool llama_kv_cache_iswa::get_can_shift() const {

@@ -71,6 +71,14 @@ struct llama_kv_rows_slice {
     llama_pos p_min = -1;
 };
 
+// the groups of the cell list of one slice built by llama_kv_cells::get_seq_cells_grouped
+struct llama_kv_rows_layout {
+    uint32_t n_common = 0;           // rows [0, n_common): the cells carried by all sequences of the slice
+    std::vector<uint32_t> own_start; // per sequence of the slice: the first row of its other cells
+    std::vector<uint32_t> own_count; // per sequence of the slice: the number of its other cells
+    uint32_t n_rows = 0;             // rows of the slice, without padding
+};
+
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
@@ -523,6 +531,176 @@ public:
             }
 
             std::fill(dst, end, -1);
+        }
+    }
+
+    // the cell lists of get_seq_cells() in the order needed by range masks:
+    //  - a single sequence: its cells in (pos, y, x) order
+    //  - several sequences: first the cells carried by all of them, then per sequence its other cells, each group in (pos, y, x) order
+    // a cell carried by some but not all sequences of the slice is listed once per sequence
+    // data == nullptr: only compute the layouts
+    LLAMA_ATTRIBUTE_NOINLINE
+    void get_seq_cells_grouped(const std::vector<llama_kv_rows_slice> & slices, int32_t * data, int64_t n_per_seq, std::vector<llama_kv_rows_layout> & layouts) const {
+        assert(slices.size() >= 1);
+
+        const int64_t n_slices = (int64_t) slices.size();
+
+        const uint32_t n_words = (used_max_p1() + 63)/64;
+
+        layouts.assign(n_slices, llama_kv_rows_layout());
+
+        // cells of the same position (f.ex. the patches of an image) in 2D order, then by cell
+        auto sort_equal_pos = [&](int32_t * first, int32_t * last) {
+            for (int32_t * a = first; a < last; ) {
+                int32_t * z = a + 1;
+                while (z < last && pos[*z] == pos[*a]) {
+                    ++z;
+                }
+                if (z - a > 1) {
+                    std::sort(a, z, [&](int32_t l, int32_t r) {
+                        const auto & el = ext_get(l);
+                        const auto & er = ext_get(r);
+                        if (el.y != er.y) {
+                            return el.y < er.y;
+                        }
+                        if (el.x != er.x) {
+                            return el.x < er.x;
+                        }
+                        return l < r;
+                    });
+                }
+                a = z;
+            }
+        };
+
+        std::vector<uint64_t> common;
+
+        for (int64_t s = 0; s < n_slices; ++s) {
+            const llama_pos pm = slices[s].p_min;
+            const auto & seq_ids = slices[s].seq_ids;
+
+            auto & layout = layouts[s];
+            layout.own_start.assign(seq_ids.size(), 0);
+            layout.own_count.assign(seq_ids.size(), 0);
+
+            int32_t * dst = data ? data + s*n_per_seq : nullptr;
+            int32_t * end = data ? dst + n_per_seq    : nullptr;
+
+            if (seq_ids.size() == 1) {
+                const llama_seq_id seq_id = seq_ids.front();
+                const auto & sp = seq_pos[seq_id];
+
+                if (data) {
+                    std::fill(dst, end, -1);
+                }
+                if (sp.empty()) {
+                    continue;
+                }
+
+                const llama_pos base = sp.begin()->first;
+                bool dense = base >= pm && int64_t(sp.rbegin()->first) - base + 1 == int64_t(sp.size());
+
+                if (!data) {
+                    layout.own_count[0] = dense ? (uint32_t) sp.size() : seq_n_cells(seq_id, pm);
+                    layout.n_rows = layout.own_count[0];
+                    continue;
+                }
+
+                // same as get_seq_cells(): reusing a freed cell must not change the order of the attention sum
+                if (dense) {
+                    GGML_ASSERT(sp.size() <= (size_t) n_per_seq);
+                    const auto & bits = seq_bits[seq_id];
+                    for (uint32_t w = 0; w < n_words; ++w) {
+                        for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
+                            const int32_t i = 64*w + ctz64(b);
+                            const int32_t j = pos[i] - base;
+                            dense &= dst[j] < 0;
+                            dst[j] = i;
+                        }
+                    }
+                }
+
+                if (dense) {
+                    layout.own_count[0] = (uint32_t) sp.size();
+                } else {
+                    // gaps and repeated positions can cancel out in the range check above
+                    std::fill(dst, end, -1);
+
+                    int32_t * cur = dst;
+                    for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
+                        GGML_ASSERT(cur < end);
+                        *cur++ = it->second;
+                    }
+                    sort_equal_pos(dst, cur);
+
+                    layout.own_count[0] = (uint32_t) (cur - dst);
+                }
+
+                layout.n_rows = layout.own_count[0];
+                continue;
+            }
+
+            // the cells carried by all sequences of the slice
+            common.assign(n_words, ~0ull);
+            llama_seq_id seq_min = seq_ids.front();
+            for (const llama_seq_id seq_id : seq_ids) {
+                const auto & bits = seq_bits[seq_id];
+                for (uint32_t w = 0; w < n_words; ++w) {
+                    common[w] &= w < bits.size() ? bits[w] : 0;
+                }
+                if (seq_pos[seq_id].size() < seq_pos[seq_min].size()) {
+                    seq_min = seq_id;
+                }
+            }
+
+            auto is_common = [&](uint32_t i) {
+                return i/64 < n_words && (common[i/64] >> (i%64)) & 1;
+            };
+
+            uint32_t n = 0;
+
+            {
+                const auto & sp = seq_pos[seq_min];
+                for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
+                    if (is_common(it->second)) {
+                        if (data) {
+                            GGML_ASSERT(dst + n < end);
+                            dst[n] = it->second;
+                        }
+                        n++;
+                    }
+                }
+                if (data) {
+                    sort_equal_pos(dst, dst + n);
+                }
+                layout.n_common = n;
+            }
+
+            for (size_t k = 0; k < seq_ids.size(); ++k) {
+                const auto & sp = seq_pos[seq_ids[k]];
+
+                layout.own_start[k] = n;
+
+                if (!data) {
+                    n += seq_n_cells(seq_ids[k], pm) - layout.n_common;
+                } else {
+                    for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
+                        if (!is_common(it->second)) {
+                            GGML_ASSERT(dst + n < end);
+                            dst[n++] = it->second;
+                        }
+                    }
+                    sort_equal_pos(dst + layout.own_start[k], dst + n);
+                }
+
+                layout.own_count[k] = n - layout.own_start[k];
+            }
+
+            layout.n_rows = n;
+
+            if (data) {
+                std::fill(dst + n, end, -1);
+            }
         }
     }
 

@@ -84,6 +84,50 @@ DECL_FATTN_MASK(64);
 
 #undef DECL_FATTN_MASK
 
+// Range mask: I32 [4, n_batch, 1, ne33], query j of a slice attends to the mask columns lo <= c < hi (lo = r[0], hi = r[1]).
+// Same result as flash_attn_mask_to_KV_max: the end of the last FATTN_KQ_STRIDE block with a visible column for the query tile.
+static __global__ void flash_attn_range_to_KV_max(
+        const int32_t * range_ptr, int * KV_max_ptr, const int ncols1, const int ne31, const int ne33, const int ntiles_x, const int n_seq) {
+    const int32_t * GGML_CUDA_RESTRICT range  = range_ptr;
+    int           * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
+
+    ggml_cuda_pdl_sync();
+
+    const int idx = blockIdx.x*blockDim.x + threadIdx.x;
+    if (idx >= ntiles_x*n_seq) {
+        return;
+    }
+
+    const int sequence = idx / ntiles_x;
+    const int jt       = idx - sequence*ntiles_x;
+
+    const int32_t * r = range + (int64_t(sequence % ne33)*ne31 + int64_t(jt)*ncols1)*4;
+
+    int hi_max = 0;
+    for (int j = 0; j < ncols1; ++j) {
+        if (jt*ncols1 + j < ne31) {
+            // two ranges per query, an empty one has hi <= lo
+            if (r[4*j + 1] > r[4*j + 0]) {
+                hi_max = max(hi_max, r[4*j + 1]);
+            }
+            if (r[4*j + 3] > r[4*j + 2]) {
+                hi_max = max(hi_max, r[4*j + 3]);
+            }
+        }
+    }
+
+    KV_max[sequence*ntiles_x + jt] = ((hi_max + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE;
+}
+
+void launch_fattn_range_to_KV_max(
+        cudaStream_t stream, const int32_t * range, int * KV_max, int ncols1, int ne31, int ne33, int ntiles_x, int n_seq) {
+    const int n = ntiles_x*n_seq;
+    const dim3 block_dim(128, 1, 1);
+    const dim3 blocks_num((n + 127)/128, 1, 1);
+    ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_range_to_KV_max, params, range, KV_max, ncols1, ne31, ne33, ntiles_x, n_seq);
+}
+
 template<int D> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_combine_results(
@@ -744,9 +788,56 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+// (local, experiment) GGML_CUDA_FATTN_MMA_DIRECT=1: with kv_rows, q5_1/q8_0 K/V rows are dequantized while the MMA kernel loads
+// its tiles instead of being converted to an f16 copy first. Same kernel variant (ncols1, ncols2) as for the f16 copy.
+template <ggml_type type_KV>
+static void ggml_cuda_flash_attn_ext_mma_direct_128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int64_t n_q = dst->src[0]->ne[1];
+    if (n_q <= 1) {
+        ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 1, 8, type_KV, type_KV>(ctx, dst);
+    } else if (n_q <= 2) {
+        ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 2, 8, type_KV, type_KV>(ctx, dst);
+    } else if (n_q <= 4) {
+        ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 8, type_KV, type_KV>(ctx, dst);
+    } else {
+        ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8, type_KV, type_KV>(ctx, dst);
+    }
+}
+
+static bool ggml_cuda_flash_attn_ext_mma_direct_applies(const ggml_tensor * dst) {
+    static const bool enabled = [] { const char * v = getenv("GGML_CUDA_FATTN_MMA_DIRECT"); return v && atoi(v) != 0; }();
+    if (!enabled) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    return dst->src[5] != nullptr && K->type == V->type && (K->type == GGML_TYPE_Q5_1 || K->type == GGML_TYPE_Q8_0) &&
+        Q->ne[0] == 128 && K->ne[0] == 128 && V->ne[0] == 128 && logit_softcap == 0.0f && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
+        Q->ne[1] <= 8 && // one query tile: a larger batch would dequantize the same rows once per tile, the f16 copy is cheaper there
+        GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && cp_async_available(cc) && ggml_cuda_highest_compiled_arch(cc) > GGML_CUDA_CC_TURING &&
+        ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
+}
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_flash_attn_ext_mma_direct_applies(dst)) {
+        if (K->type == GGML_TYPE_Q5_1) {
+            ggml_cuda_flash_attn_ext_mma_direct_128<GGML_TYPE_Q5_1>(ctx, dst);
+        } else {
+            ggml_cuda_flash_attn_ext_mma_direct_128<GGML_TYPE_Q8_0>(ctx, dst);
+        }
+        return;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
@@ -926,6 +1017,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    // a range mask is read by the MMA and vec kernels through kv_rows only, without a bias
+    if (ggml_cuda_fattn_mask_is_range(mask) && (!kv_rows || mask->ne[0] != 4 || mask->ne[2] != 1 || max_bias != 0.0f ||
+            ggml_flash_attn_ext_has_bias(dst) || !(GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc)))) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
@@ -1050,7 +1147,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
-        if (vec_rows) {
+        // (local, experiment) GGML_CUDA_FATTN_ROWS_MMA_MIN_KV=<n>: one query over at least n rows uses the MMA kernel instead of the vec kernel
+        static const int64_t rows_mma_min_kv = [] { const char * v = getenv("GGML_CUDA_FATTN_ROWS_MMA_MIN_KV"); return v ? atoll(v) : INT64_MAX; }();
+        if (vec_rows && n_kv < rows_mma_min_kv) {
             return BEST_FATTN_KERNEL_VEC;
         }
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
@@ -1073,7 +1172,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
             // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4, a quantized K/V needs a row converter
             const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
-                (!quantized || (ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type))) &&
+                (!quantized || (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && ggml_get_to_fp16_rows_cuda(K->type))) &&
                 ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
             if (!quantized) {

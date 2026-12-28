@@ -1096,6 +1096,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     }
 
     if (galloc->n_nodes != graph->n_nodes) {
+        if (getenv("GGML_ALLOC_TRACE")) { static int n_trace = 0; if (n_trace++ < 6) { GGML_LOG_WARN("%s: n_nodes %d reserved, %d in the graph\n", __func__, galloc->n_nodes, graph->n_nodes); } }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
 #endif
@@ -1103,6 +1104,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     }
 
     if (galloc->n_leafs != graph->n_leafs) {
+        if (getenv("GGML_ALLOC_TRACE")) { static int n_trace = 0; if (n_trace++ < 6) { GGML_LOG_WARN("%s: n_leafs %d reserved, %d in the graph\n", __func__, galloc->n_leafs, graph->n_leafs); } }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of leafs\n", __func__);
 #endif
@@ -1114,6 +1116,14 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
 
         if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
+            if (getenv("GGML_ALLOC_TRACE")) {
+                static int n_trace = 0;
+                if (graph->n_nodes > 100 && graph->n_nodes != 724 && n_trace++ < 10) {
+                    GGML_LOG_WARN("%s: node %d %s (%s) [%lld %lld %lld %lld] needs %zu > reserved %zu\n", __func__, i, node->name, ggml_op_name(node->op),
+                        (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3],
+                        ggml_backend_buft_get_alloc_size(galloc->bufts[node_alloc->dst.buffer_id], node), node_alloc->dst.size_max);
+                }
+            }
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
@@ -1126,6 +1136,14 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
                 continue;
             }
             if (!ggml_gallocr_node_needs_realloc(galloc, src, &node_alloc->src[j])) {
+                if (getenv("GGML_ALLOC_TRACE")) {
+                    static int n_trace = 0;
+                    if (graph->n_nodes > 100 && graph->n_nodes != 724 && n_trace++ < 10) {
+                        GGML_LOG_WARN("%s: src %d %s [%lld %lld %lld %lld] of node %d %s (%s) needs %zu > reserved %zu\n", __func__, j, src->name,
+                            (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], (long long) src->ne[3], i, node->name, ggml_op_name(node->op),
+                            ggml_backend_buft_get_alloc_size(galloc->bufts[node_alloc->src[j].buffer_id], src), node_alloc->src[j].size_max);
+                    }
+                }
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name);
 #endif
