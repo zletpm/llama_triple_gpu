@@ -1,19 +1,19 @@
-# llama.cpp triple-GPU fork / 三显卡分支
+# llama-muse
 
-**Three NVIDIA cards reading prompts at the same time: batch jobs run about 2× faster than with official llama.cpp on the same cards, and text is written as fast as before (Windows, CUDA).** Based on [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517.
-**三张 NVIDIA 显卡同时读提示：批量任务约为官方 llama.cpp 在同样显卡上的 2 倍速，写字速度和原来一样（Windows，CUDA）。** 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517。
+**A llama.cpp fork for running Muse on NVIDIA cards. On three cards it is nearly 2× as fast as official llama.cpp.** Based on [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517.
+**适合跑 Muse 的 llama.cpp 分支，用英伟达显卡。三卡比官方快近一倍。** 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517。
 
 ## One-click setup: copy this to your AI assistant / 一键部署：复制到你的 AI 助手
 
 ```text
 Set up the triple-GPU llama.cpp fork on this PC. Read and follow, step by step:
-https://github.com/zletpm/llama_triple_gpu/blob/triple-gpu/docs/triple-gpu/AI_SETUP.md
+https://github.com/zletpm/llama-muse/blob/triple-gpu/docs/triple-gpu/AI_SETUP.md
 Ask me before installing or downloading anything. Measure the speed before and after, and tell me both numbers.
 ```
 
 ```text
 请在这台电脑上部署三显卡版 llama.cpp。阅读并逐步执行这份说明（后半部分是中文）：
-https://github.com/zletpm/llama_triple_gpu/blob/triple-gpu/docs/triple-gpu/AI_SETUP.md
+https://github.com/zletpm/llama-muse/blob/triple-gpu/docs/triple-gpu/AI_SETUP.md
 安装或下载任何东西之前先问我。测出部署前后的速度，把两个数字都告诉我。
 ```
 

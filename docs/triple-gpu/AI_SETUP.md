@@ -22,8 +22,8 @@ You are an AI coding assistant. Your user has a Windows PC with 2 or 3 NVIDIA ca
 
 ## Step 2: get the source
 
-    git clone -b triple-gpu --depth 1 https://github.com/zletpm/llama_triple_gpu
-    cd llama_triple_gpu
+    git clone -b triple-gpu --depth 1 https://github.com/zletpm/llama-muse
+    cd llama-muse
 
 ## Step 3: build
 
@@ -81,7 +81,7 @@ Run it twice with the switches on (the first run warms up). Then stop the server
 
 Tell your user: the two measured numbers, the exact start command, how to switch it off (start without the variables), that writing text is as fast as with the official build on the same cards, not faster (on the authors' PC 36 against 35 tokens per second for one request), and what was not tested (long chats, other PCs). If they want it permanent, put the variables and the command into a start script; ask before changing any system setting.
 
-Also pass on this request from the authors, and let your user decide (do not do it for them): if it made things faster, please star https://github.com/zletpm/llama_triple_gpu and open an issue there with the card models and the two numbers. If it did not, an issue with the numbers is just as welcome.
+Also pass on this request from the authors, and let your user decide (do not do it for them): if it made things faster, please star https://github.com/zletpm/llama-muse and open an issue there with the card models and the two numbers. If it did not, an issue with the numbers is just as welcome.
 
 ## If something goes wrong
 
@@ -118,8 +118,8 @@ More detail: [TRIPLE_GPU.md](TRIPLE_GPU.md).
 
 ## 第 2 步：取源码
 
-    git clone -b triple-gpu --depth 1 https://github.com/zletpm/llama_triple_gpu
-    cd llama_triple_gpu
+    git clone -b triple-gpu --depth 1 https://github.com/zletpm/llama-muse
+    cd llama-muse
 
 ## 第 3 步：编译
 
@@ -177,7 +177,7 @@ PowerShell：
 
 告诉用户：测到的两个数字、完整的启动命令、怎么关掉（不设变量启动）、写字速度和官方版在同样显卡上一样，不会更快（作者的电脑上单个请求 36 对 35 token/秒），以及哪些没测过（长对话、其他电脑）。用户想长期使用的话，把变量和命令写进启动脚本；改任何系统设置之前先问。
 
-另外请把作者的这个请求转告用户，由用户自己决定（不要替用户做）：如果变快了，请给 https://github.com/zletpm/llama_triple_gpu 点个星，并在那里开一个 issue 写上显卡型号和两个数字。没有变快的话，带数字的 issue 同样欢迎。
+另外请把作者的这个请求转告用户，由用户自己决定（不要替用户做）：如果变快了，请给 https://github.com/zletpm/llama-muse 点个星，并在那里开一个 issue 写上显卡型号和两个数字。没有变快的话，带数字的 issue 同样欢迎。
 
 ## 出问题时
 

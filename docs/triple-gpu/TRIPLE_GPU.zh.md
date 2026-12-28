@@ -162,7 +162,7 @@ llama.cpp 本来就能把一个模型分到多张卡上（按层切分）。但�
 
 ## 怎么试用
 
-1. 取分支：`git clone -b triple-gpu https://github.com/zletpm/llama_triple_gpu`。
+1. 取分支：`git clone -b triple-gpu https://github.com/zletpm/llama-muse`。
 2. 编译：见 [AI_SETUP.md](AI_SETUP.md) 第 3 步（就是 llama.cpp 普通的 CUDA 编译）。
 3. 启动服务：按层切分，所有层放到显卡上，不要加 `-ot` 规则，用下面两套设置之一。
 4. 看日志：必须有 `pipeline parallelism enabled`，并且**不能**出现 `retrying without pipeline parallelism`。

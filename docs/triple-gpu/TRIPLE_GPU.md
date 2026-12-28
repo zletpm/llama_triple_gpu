@@ -162,7 +162,7 @@ In every setting, 962–977 of 1,000 batch answers were equal to a reference run
 
 ## How to try it
 
-1. Get the branch: `git clone -b triple-gpu https://github.com/zletpm/llama_triple_gpu`.
+1. Get the branch: `git clone -b triple-gpu https://github.com/zletpm/llama-muse`.
 2. Build it: see [AI_SETUP.md](AI_SETUP.md), step 3 (the normal llama.cpp CUDA build).
 3. Start the server with layer split, all layers on the cards, and no `-ot` rule, with one of the two sets below.
 4. Check the log: it must say `pipeline parallelism enabled` and must **not** say `retrying without pipeline parallelism`.
