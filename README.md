@@ -1,18 +1,19 @@
 # llama-muse
 
 **Official llama.cpp, optimized for Muse on NVIDIA cards, above all with several cards: the same three cards run 2× as fast as the official build.** Based on [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517.
+
 **基于官方 llama.cpp，优化了 Muse 在英伟达显卡上的表现，特别是多卡速度：同样的三张卡，速度是官方原版的 2 倍。** 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp) b13517。
 
 ## One-click setup: copy this to your AI assistant / 一键部署：复制到你的 AI 助手
 
 ```text
-Set up the triple-GPU llama.cpp fork on this PC. Read and follow, step by step:
+Set up llama-muse on this PC. Read and follow, step by step:
 https://github.com/zletpm/llama-muse/blob/triple-gpu/docs/triple-gpu/AI_SETUP.md
 Ask me before installing or downloading anything. Measure the speed before and after, and tell me both numbers.
 ```
 
 ```text
-请在这台电脑上部署三显卡版 llama.cpp。阅读并逐步执行这份说明（后半部分是中文）：
+请在这台电脑上部署 llama-muse。阅读并逐步执行这份说明（后半部分是中文）：
 https://github.com/zletpm/llama-muse/blob/triple-gpu/docs/triple-gpu/AI_SETUP.md
 安装或下载任何东西之前先问我。测出部署前后的速度，把两个数字都告诉我。
 ```
@@ -70,13 +71,8 @@ Numbers, settings and how it works: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-
 数字、设置和原理见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。如果对你有用，请开一个 issue 写上你的显卡和前后速度。
 
 ## Credits / 致谢
-**zletpm.** He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.<br>
-**zletpm's Claude assistant** — an AI assistant working on zletpm's PC: Claude Code (Anthropic), running the models Claude Opus 5.6 (the first part of the work) and Claude Fable 5.2 (the rest). Tracing, code and measurements, directed by zletpm. A second Claude Code agent on Claude Sonnet wrote the first drafts of these documents.<br>
-All code in this branch was written by AI under zletpm's direction and has not been reviewed by the llama.cpp maintainers.<br>
 
-**zletpm。** 他发现每张卡只有约 65% 的时间在忙；从算力推断（5080 + 5070 Ti 约等于一张桌面版 5090）这是软件上的损失；决定修改引擎源码；在第一次三卡测试更慢之后坚持重试三卡；在服务端改动被判断为"不值得做"之后坚持推进；制定验收测试；搭建并运行这套硬件。<br>
-**zletpm's Claude assistant** — 在 zletpm 的电脑上工作的 AI 助手：Claude Code（Anthropic），使用的模型是 Claude Opus 5.6（前一部分工作）和 Claude Fable 5.2（其余部分）。在 zletpm 的指导下做追踪、写代码、做测量。这些文档的初稿由另一个使用 Claude Sonnet 的 Claude Code 助手撰写。<br>
-本分支的全部代码由 AI 在 zletpm 的指导下编写，未经 llama.cpp 维护者审阅。<br>
+zletpm and Claude (Anthropic). / zletpm 和 Claude（Anthropic）。
 
 *Below this line is the original llama.cpp README. / 以下是 llama.cpp 原版 README。*
 
