@@ -19,99 +19,55 @@ https://github.com/zletpm/llama-muse/blob/triple-gpu/docs/triple-gpu/AI_SETUP.md
 
 ## English
 
-**Do you have this problem?** You have 2 or 3 NVIDIA cards, but each card stays well below 100% busy while llama.cpp reads prompts, or adding a card makes it slower. On Windows the cards mostly take turns.
-
-**What you get.** One `llama-server` that reads prompts with all cards at once, writes text as fast as the official build, and can chat with a draft model while a batch job runs next to it.
-
-Measured on one Windows 11 PC (RTX 5090 Laptop + RTX 5070 Ti + RTX 5080) with the model Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0. Batch job with 64 short one-token requests at once:
+Measured on one Windows 11 PC (RTX 5090 Laptop + RTX 5070 Ti + RTX 5080) with Muse Glimmer 1.5 30B, 64 short requests at once:
 
 | Setup | Requests per minute |
 |---|---|
-| Official llama.cpp, 2 cards (its best setting here) | about 1,400 |
-| Official llama.cpp, 3 cards (the third card makes it slower) | about 1,100 |
+| Official llama.cpp, 3 cards | about 1,100 |
+| Official llama.cpp, 2 cards | about 1,400 |
 | **This fork, 3 cards** | **about 2,300** |
-| This fork, 2 cards (a small gain) | about 1,500 |
 
-- **Reading in the batch job:** about 8,000–8,900 new prompt tokens per second in total (official: about 4,500 on three cards, 5,650 on two).
-- **One long prompt:** about 7,400 tokens per second (official: about 3,900 on three cards, 4,800 on two).
-- **Writing, one request:** about 36 tokens per second (official: 35 on three cards, 42 on two). Equal, not faster.
-- **Writing, many requests at once:** about 600 tokens per second in total with 62 writers (8 writers: about 230, 16: about 320, 32: about 480).
-- **Chat plus batch job:** chat alone about 75 tokens per second with the draft model; with a batch job running, about 30 per chat (two at a time) and about 1,000 batch requests per minute. Before this was built, such a chat got about 1 token per second.
-- **Three chats writing at once:** about 110 tokens per second in total for prose, about 190 for code (draft model, no batch job).
-- **Long prompt with the draft model loaded:** about 6,300 tokens per second at 31,000 tokens, about 4,200 at 186,000.
-- Answers stayed within normal run-to-run noise. 20,000 requests in a row ran without an error.
+One long prompt is read at about 7,400 tokens per second (official: about 3,900). Writing a single answer is as fast as official, not faster.
 
-**Try it** (build this branch first). For batch jobs, set these, then start `llama-server` with `-sm layer -ngl 99` and no `-ot` rule:
+**Try it** (build this branch first). Set these, then start `llama-server` with `-sm layer -ngl 99` and no `-ot` rule:
 
-    GGML_CUDA_STAGED_COPY=1            # copy between cards through main memory
-    GGML_CUDA_FEEDER=1                 # one helper thread for each card after the first
+    GGML_CUDA_STAGED_COPY=1
+    GGML_CUDA_FEEDER=1
     GGML_SCHED_INPUTS_FIRST=1
-    LLAMA_GRAPH_REUSE_MAX_TOKENS=64    # reuse graphs for writing only
-    LLAMA_SERVER_LANES=4               # for requests that need one token each
+    LLAMA_GRAPH_REUSE_MAX_TOKENS=64
+    LLAMA_SERVER_LANES=4
 
-The log must say `pipeline parallelism enabled`, and must **not** say `retrying without pipeline parallelism`. The settings for chat with a draft model are on the details page.
+The log must say `pipeline parallelism enabled`.
 
-**Limits.**
-- Tested on one PC and one model (Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0). Windows + CUDA only; Linux and AMD were not tested.
-- The gain is in reading prompts. Writing is equal, not faster. Two cards gain little (about 7%).
-- While one chat reads a long prompt and another writes, reading drops to about a third of its speed or less, so that writing can go on.
-- 64 slots, 490,000 tokens of context and 3 chat + 61 batch slots are the authors' start script, not defaults.
-- Chat and batch together: if a batch step finds no room in the context memory, **all requests are aborted**. Not seen at 450,000, not fixed.
-- Crashes were found and fixed on the day it was built. A systematic test of all setting combinations is still to do.
-- `--swa-full -ctxcp 0` suit batch jobs; for chat you may want checkpoints.
-- All code was written by AI and has not been reviewed by the llama.cpp maintainers.
+**Limits.** Tested on one PC and one model, Windows + CUDA only. All code was written by AI and has not been reviewed by the llama.cpp maintainers.
 
-Exact numbers, how it works and tuning: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-gpu/TRIPLE_GPU.md).
-
-**If it works for you:** please star the repository and open an issue with your card models and your before/after numbers. Results from other PCs are what this project needs most — so far it was measured on one.
+Numbers, settings and how it works: [docs/triple-gpu/TRIPLE_GPU.md](docs/triple-gpu/TRIPLE_GPU.md). If it works for you, please open an issue with your cards and your before/after numbers.
 
 ## 中文
 
-**你有没有这个问题？** 你有 2 到 3 张 NVIDIA 显卡，但 llama.cpp 读提示时每张卡的占用都远低于 100%，或者多加一张卡反而更慢。在 Windows 上，几张卡大部分时间是轮流干活。
-
-**能得到什么。** 一个 `llama-server`：读提示时所有卡同时干活；写字和官方版一样快；还能在跑批量任务的同时，用草稿模型陪你聊天。
-
-在一台 Windows 11 电脑上实测（RTX 5090 笔记本卡 + RTX 5070 Ti + RTX 5080），模型是 Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0。批量任务，同时 64 个只要 1 个 token 的短请求：
+在一台 Windows 11 电脑上测得（RTX 5090 Laptop + RTX 5070 Ti + RTX 5080），模型 Muse Glimmer 1.5 30B，64 个短请求同时跑：
 
 | 配置 | 每分钟请求数 |
 |---|---|
-| 官方 llama.cpp，2 张卡（官方版在这台电脑上的最好设置） | 约 1,400 |
-| 官方 llama.cpp，3 张卡（加第三张卡反而更慢） | 约 1,100 |
+| 官方 llama.cpp，3 张卡 | 约 1,100 |
+| 官方 llama.cpp，2 张卡 | 约 1,400 |
 | **本分支，3 张卡** | **约 2,300** |
-| 本分支，2 张卡（提升很小） | 约 1,500 |
 
-- **批量任务的读入：** 合计约 8,000–8,900 个新读入 token/秒（官方三卡约 4,500，两卡约 5,650）。
-- **单条长提示：** 读入约 7,400 token/秒（官方三卡约 3,900，两卡约 4,800）。
-- **写字，单个请求：** 约 36 token/秒（官方三卡 35，两卡 42）。持平，没有变快。
-- **写字，多个请求同时：** 62 路合计约 600 token/秒（8 路约 230，16 路约 320，32 路约 480）。
-- **聊天加批量任务：** 用草稿模型时单独聊天约 75 token/秒；批量任务同时在跑时，每个聊天约 30 token/秒（同时两个），批量约 1,000 个请求/分钟。做这个功能之前，这种情况下聊天只有约 1 token/秒。
-- **三个聊天同时写：** 合计散文约 110 token/秒，代码约 190 token/秒（用草稿模型，不跑批量）。
-- **带草稿模型读长提示：** 31,000 token 时约 6,300 token/秒，186,000 token 时约 4,200 token/秒。
-- 答案在正常的重跑波动之内。连续 20,000 个请求没有报错。
+读一个长提示约 7,400 token/秒（官方约 3,900）。单个回答的写字速度和官方持平，不是更快。
 
-**怎么用**（先编译本分支）。批量任务设下面的变量，再用 `-sm layer -ngl 99` 启动 `llama-server`，不要加 `-ot` 规则：
+**怎么用**（先编译本分支）。设下面的变量，再用 `-sm layer -ngl 99` 启动 `llama-server`，不要加 `-ot` 规则：
 
-    GGML_CUDA_STAGED_COPY=1            # 卡间数据经主机内存中转
-    GGML_CUDA_FEEDER=1                 # 第一张卡之后，每张卡一个辅助线程
+    GGML_CUDA_STAGED_COPY=1
+    GGML_CUDA_FEEDER=1
     GGML_SCHED_INPUTS_FIRST=1
-    LLAMA_GRAPH_REUSE_MAX_TOKENS=64    # 只在写字时复用计算图
-    LLAMA_SERVER_LANES=4               # 用于每个只要 1 个 token 的请求
+    LLAMA_GRAPH_REUSE_MAX_TOKENS=64
+    LLAMA_SERVER_LANES=4
 
-日志里要有 `pipeline parallelism enabled`，并且**不能**出现 `retrying without pipeline parallelism`。带草稿模型聊天的设置见详细页面。
+日志里要有 `pipeline parallelism enabled`。
 
-**限制。**
-- 只在一台电脑、一个模型（Muse Glimmer 1.5 30B, NVFP4 GGUF, KV cache q8_0）上测过。只测了 Windows + CUDA；Linux 和 AMD 没测。
-- 提升在读提示上。写字是持平，不是更快。两张卡提升很小（约 7%）。
-- 一个聊天在读长提示、另一个在写时，读的速度会降到约三分之一甚至更低，好让写字不停。
-- 64 个通道、490,000 token 上下文、3 个聊天 + 61 个批量通道，是作者的启动脚本，不是默认值。
-- 聊天和批量同时跑时：如果某一步批量在上下文缓存里找不到空位，**所有请求都会被中止**。450,000 下没遇到过，还没修。
-- 做出来当天发现过几个崩溃，已修复。各种设置组合的系统测试还没做。
-- `--swa-full -ctxcp 0` 适合批量任务；聊天可能需要检查点。
-- 全部代码由 AI 编写，未经 llama.cpp 维护者审阅。
+**限制。** 只在一台电脑、一个模型上测过，只支持 Windows + CUDA。全部代码由 AI 编写，未经 llama.cpp 维护者审阅。
 
-精确数字、原理和调优见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。
-
-**如果对你有用：** 请给仓库点个星，并开一个 issue 写上你的显卡型号和前后速度。别的电脑上的结果是这个项目最需要的——目前只在一台电脑上测过。
+数字、设置和原理见 [docs/triple-gpu/TRIPLE_GPU.zh.md](docs/triple-gpu/TRIPLE_GPU.zh.md)。如果对你有用，请开一个 issue 写上你的显卡和前后速度。
 
 ## Credits / 致谢
 **zletpm.** He noticed that each card was busy only about 65% of the time, argued from the cards' compute (5080 + 5070 Ti is about a desktop 5090) that this was a software loss, decided to change the engine source, insisted on retrying three cards after the first three-card test was slower, pushed for the server change after it had been judged not worth it, set the acceptance tests, and built and runs the hardware.<br>
